@@ -9,6 +9,7 @@ from typing import Any, Callable, Protocol
 
 from .collectors import CollectionResult, SHANGHAI, collect_usage
 from .constants import (
+    DEFAULT_HISTORY_DAYS,
     APP_VERSION,
     COLLECTOR_VERSION,
     COMMUNITY_RANK_PATH,
@@ -149,7 +150,7 @@ class TokenFleetClient:
         self.state_store.save(state)
         return credential
 
-    def preview(self, *, history_days: int = 366) -> CollectionResult:
+    def preview(self, *, history_days: int = DEFAULT_HISTORY_DAYS) -> CollectionResult:
         experimental = (
             self.settings_store.load().experimental_sources_enabled
             if self.settings_store
@@ -162,7 +163,7 @@ class TokenFleetClient:
             cursor_archive=self.cursor_archive,
         )
 
-    def sync(self, *, history_days: int = 366) -> SyncSummary:
+    def sync(self, *, history_days: int = DEFAULT_HISTORY_DAYS) -> SyncSummary:
         try:
             summary = self._sync_once(history_days=history_days)
         except Exception as error:
@@ -183,7 +184,7 @@ class TokenFleetClient:
         self.state_store.save(state)
         return summary
 
-    def _sync_once(self, *, history_days: int = 366) -> SyncSummary:
+    def _sync_once(self, *, history_days: int = DEFAULT_HISTORY_DAYS) -> SyncSummary:
         credential = self._credential_for_pinned_origin()
         result = self.preview(history_days=history_days)
         generated = generated_at()

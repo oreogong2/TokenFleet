@@ -79,6 +79,9 @@ class OfficialPriceImport(PriceCreate):
     @classmethod
     def official_public_page(cls, value: str) -> str:
         parsed = urlsplit(value)
+        if parsed.hostname == 'aistudio.google.com' and value not in (
+                'https://aistudio.google.com/docs/pricing', 'https://aistudio.google.com/docs/pricing/'):
+            raise ValueError('a canonical Google pricing URL is required')
         paths = OFFICIAL_PAGES.get(parsed.hostname or '', ())
         if (parsed.scheme != 'https' or parsed.username or parsed.password or parsed.port
                 or parsed.query or parsed.fragment
@@ -267,9 +270,12 @@ def read_extended_device_catalog(principal: DevicePrincipal = Depends(get_device
     return public_catalog(session, principal.device.org_id, legacy_client=True, include_gemini=True)
 
 
-def first_seen_dates(session: Session, org_id: str) -> dict[str, date]:
-    rows = session.execute(select(DailyUsage.model, func.min(DailyUsage.usage_date)).where(
-        DailyUsage.org_id == org_id, DailyUsage.is_deleted.is_(False)).group_by(DailyUsage.model).limit(10_001)).all()
+def first_seen_dates(session: Session, org_id: str, tool: str = '*') -> dict[str, date]:
+    query = select(DailyUsage.model, func.min(DailyUsage.usage_date)).where(
+        DailyUsage.org_id == org_id, DailyUsage.is_deleted.is_(False))
+    if tool != '*':
+        query = query.where(func.lower(func.trim(DailyUsage.tool)) == normalize_tool(tool))
+    rows = session.execute(query.group_by(DailyUsage.model).limit(10_001)).all()
     if len(rows) > 10_000:
         raise HTTPException(status_code=422, detail='model inventory exceeds inspection bound')
     result: dict[str, date] = {}
@@ -332,7 +338,7 @@ def import_price(payload: OfficialPriceImport, actor: PricePrincipal = Depends(g
         raise HTTPException(status_code=403, detail='historical verification requires an administrator')
     effective = payload.effective_from
     if effective is None:
-        effective = first_seen_dates(session, actor.org_id).get(model)
+        effective = first_seen_dates(session, actor.org_id, payload.tool).get(model)
         if effective is None:
             raise HTTPException(status_code=422, detail='model has no ledger first appearance; supply an official date')
     values = payload.model_dump(exclude={'effective_from'})

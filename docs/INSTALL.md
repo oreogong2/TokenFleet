@@ -6,6 +6,8 @@
 
 > **beta.12 macOS 优化：** 已降低采集 helper 与 sqlite3 查询的系统优先级，并把冷启动后的首次自动采集延后约 105 秒；用户手动“立即刷新”仍会立即执行。老用户在原设备原位升级即可，不要卸载、清数据或重新领取设备码。
 
+> **当前源码的统计范围**　macOS 新安装及 Windows 默认统计最近 365 天，含当天。macOS 已保存的天数、手动关闭的来源和换机后的上传日期限制均保留。首次刷新可能补计较早的用量，并通过已开启的同步更新排名。
+
 > **beta.11 升级提醒：** macOS 与 Windows 的实验 Agent 来源将在升级后默认开启（包括老用户），自动只读扫描新增工具的固定目录，默认统计最近 180 天；macOS 沿用用户原有统计窗口。个人总量和排行榜普遍上涨属于正常补计。用户可随时在 macOS“设置 → 统计与采集”或 Windows 本机页／`tokenfleet experimental disable` 关闭，beta.11 及后续版本中的显式关闭会永久尊重。Windows 的 ZCode 继续默认采集且不受开关控制；Cursor 仍需主动导入 Usage CSV，Copilot OTel 仍需自行开启 exporter，结果可能显示为 Copilot CLI 或 Copilot Chat。
 
 ## 1. 三套身份不要混在一起

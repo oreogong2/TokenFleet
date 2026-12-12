@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - exercised by the missing-decoder fixtu
 from .codex_history import history_position, prefix_usage, rollout_id, ancestor_path, history_index, source_lines, strict_usage, context_sentinel, HistoryReadError
 
 from .constants import (
+    DEFAULT_HISTORY_DAYS,
     ACCOUNTING_TIMEZONE,
     MAX_RELEVANT_LINE_BYTES,
     MAX_SOURCE_FILES,
@@ -378,11 +379,12 @@ def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], l
                 continue
     # Only Claude Desktop's native project files have per-message Claude Code
     # semantics. Do not consume cumulative audit events or ordinary chat storage.
-    def children(directory: Path, limit: int) -> list[Path]:
+    def children(directory: Path, limit: int, prefix: str = "") -> list[Path]:
         if not local(directory) or not directory.is_dir():
             return []
         try:
-            return sorted(p for p in directory.iterdir() if not p.name.startswith("."))[:limit]
+            return sorted(p for p in directory.iterdir() if p.name.startswith(prefix)
+                          and not p.name.startswith(".") and p.is_dir() and local(p))[:limit]
         except OSError:
             return []
 
@@ -400,9 +402,7 @@ def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], l
     for desktop in desktop_roots:
         for account in children(desktop, 32):
             for org in children(account, 32):
-                for session in children(org, 1024):
-                    if not session.name.startswith("local_"):
-                        continue
+                for session in children(org, remaining, "local_"):
                     if not remaining:
                         return codex, claude
                     remaining -= 1
@@ -415,7 +415,7 @@ def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], l
 def collect_usage(
     home: Path,
     *,
-    history_days: int = 366,
+    history_days: int = DEFAULT_HISTORY_DAYS,
     include_experimental: bool = False,
     cursor_archive: Path | None = None,
 ) -> CollectionResult:
@@ -433,15 +433,15 @@ def collect_usage(
         for directory in (root, root.parent / "archived_sessions"):
             if i and (directory.is_symlink() or getattr(directory, "is_junction", lambda: False)()):
                 continue
-            for path in _jsonl_files(directory, datetime.min.replace(tzinfo=timezone.utc)):
-                if i and path.is_symlink():
-                    continue
-                codex_history_paths.append(path)
-                try:
-                    if directory == root and path.stat().st_mtime >= cutoff.timestamp():
-                        codex_paths.append(path)
-                except OSError:
-                    continue
+            # Apply the active limit after the date filter. A large archive of
+            # unrelated old rollouts must not consume the recent-file budget.
+            if directory == root:
+                history: list[Path] = []
+                active = _jsonl_files(directory, cutoff, history=history)
+                codex_paths.extend(p for p in active if not i or not p.is_symlink())
+            else:
+                history = _jsonl_files(directory, datetime.min.replace(tzinfo=timezone.utc))
+            codex_history_paths.extend(p for p in history if not i or not p.is_symlink())
             codex_history_paths.extend(p for p in directory.rglob("*.jsonl.zst")
                                        if p.is_file() and not p.is_symlink())
     claude_paths = [p for i, root in enumerate(claude_roots) for p in _jsonl_files(root, cutoff)
@@ -473,7 +473,7 @@ def collect_usage(
     incomplete_experimental_buckets: set[tuple[str, str, str]] = set()
     if include_experimental:
         source_cutoff = datetime.now(timezone.utc) - timedelta(
-            days=min(history_days, 180) + 2
+            days=min(history_days, DEFAULT_HISTORY_DAYS) + 2
         )
         paths = _resolved_experimental_paths(home, cursor_archive=cursor_archive)
         source_results = (
@@ -550,7 +550,7 @@ def collect_usage(
     cursor_records = [
         record for record in cursor_records if _day_is_in_range(record.day, oldest, today)
     ]
-    experimental_oldest = today - timedelta(days=min(history_days, 180) - 1)
+    experimental_oldest = today - timedelta(days=min(history_days, DEFAULT_HISTORY_DAYS) - 1)
     experimental_records = [
         record
         for record in experimental_records
@@ -605,7 +605,7 @@ def _day_is_in_range(value: str, oldest: date, newest: date) -> bool:
     return oldest <= parsed <= newest
 
 
-def _jsonl_files(root: Path, cutoff: datetime) -> list[Path]:
+def _jsonl_files(root: Path, cutoff: datetime, *, history: list[Path] | None = None) -> list[Path]:
     if not root.is_dir():
         return []
     found: list[Path] = []
@@ -621,7 +621,11 @@ def _jsonl_files(root: Path, cutoff: datetime) -> list[Path]:
         except OSError:
             continue
         modified = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-        if path.is_file() and modified >= cutoff:
+        if not path.is_file():
+            continue
+        if history is not None and (len(history) < MAX_SOURCE_FILES or modified >= cutoff):
+            history.append(path)
+        if modified >= cutoff:
             found.append(path)
             if len(found) > MAX_SOURCE_FILES:
                 break
@@ -906,6 +910,8 @@ def _collect_codex(
             if ancestor is None:
                 history_incomplete = True
             else:
+                # Reuse the verified candidate for prefix lookups in this scan only.
+                history_paths[scan.history_base[0]] = [ancestor]
                 ancestry[path.resolve()] = ancestor.resolve()
                 pending.append(ancestor)
         # Retain each physical continuation; copies of the same rollout still dedupe.
@@ -1114,12 +1120,14 @@ class _ClaudeCandidate:
     timestamp: datetime
     has_stop_reason: bool
     line_number: int
+    request_key: str | None
+    uuid_key: str | None
 
 
 def _collect_claude(
     paths: list[Path], diagnostics: CollectionDiagnostics
 ) -> tuple[list[UsageRecord], set[tuple[str, str, str]]]:
-    responses: dict[str, _ClaudeCandidate] = {}
+    responses: dict[tuple[str, str | None, str | None], _ClaudeCandidate] = {}
     incomplete_buckets: set[tuple[str, str, str]] = set()
     unresolved_days: set[str] = set()
     unresolved_models: set[str] = set()
@@ -1191,11 +1199,39 @@ def _collect_claude(
                 timestamp,
                 isinstance(stop_reason, str) and bool(stop_reason.strip()),
                 line_number,
+                f"request:{request_id.strip()}" if request_id else None,
+                f"uuid:{object_uuid.strip()}" if isinstance(object_uuid, str) and object_uuid.strip() else None,
             )
-            existing = responses.get(identity)
+            copy_key = (identity, candidate.request_key, candidate.uuid_key)
+            existing = responses.get(copy_key)
             if existing is None or _prefer_claude(candidate, existing):
-                responses[identity] = candidate
-    records = [candidate.record for candidate in responses.values()]
+                responses[copy_key] = candidate
+    if len(responses) > 1:
+        # A partial stream may have only a request ID or UUID. Never join two
+        # distinct response IDs, even when a client reused its request ID.
+        aliases: dict[str, str | None] = {}
+
+        def link(key: str, target: str) -> None:
+            aliases[key] = target if aliases.get(key, target) == target else None
+
+        for (identity, _, _), candidate in responses.items():
+            if identity.startswith("response:"):
+                for key in (candidate.request_key, candidate.uuid_key):
+                    if key:
+                        link(key, identity)
+            if candidate.uuid_key and candidate.request_key:
+                link("request-for-" + candidate.uuid_key, candidate.request_key)
+        unique: dict[str, _ClaudeCandidate] = {}
+        for (identity, _, _), candidate in responses.items():
+            if not identity.startswith("response:"):
+                uuid_key = candidate.uuid_key or ""
+                request = candidate.request_key or aliases.get("request-for-" + uuid_key)
+                identity = aliases.get(uuid_key) or aliases.get(request or "") or request or identity
+            if identity not in unique or _prefer_claude(candidate, unique[identity]):
+                unique[identity] = candidate
+        records = [candidate.record for candidate in unique.values()]
+    else:
+        records = [candidate.record for candidate in responses.values()]
     known_keys = {(record.day, record.tool, record.model) for record in records}
     if has_fully_unresolved_skip:
         incomplete_buckets.update(known_keys)
@@ -2067,7 +2103,7 @@ FROM message WHERE json_valid(data) AND json_extract(data,'$.role')='assistant'
     return """SELECT {id} AS request_id, session_id, ts, {model} AS model, input_tokens AS inp, output_tokens AS outp,
        {reasoning} AS thoughts, cache_read_tokens AS hit, cache_write_tokens AS written, {total} AS reported
 FROM local_runtime_token_usage ORDER BY ts, request_id""".format(
-        id="coalesce(nullif(msg_id,''),id)" if "msg_id" in columns else "id",
+        id="CASE WHEN nullif(msg_id,'') IS NOT NULL THEN 'msg:' || msg_id ELSE 'row:' || id END" if "msg_id" in columns else "id",
         model="model" if "model" in columns else "NULL",
         reasoning="reasoning_tokens" if "reasoning_tokens" in columns else "0", total=total)
 
@@ -2076,7 +2112,6 @@ def _collect_ledger(tool: str, candidates: list[Path]) -> _SourceResult:
     files = [p for p in candidates if _local_file(p)]
     unique: dict[str, UsageRecord] = {}
     failed = skipped = 0
-    incomplete: set[tuple[str, str, str]] = set()
     for path in files:
         try:
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
@@ -2091,7 +2126,6 @@ def _collect_ledger(tool: str, candidates: list[Path]) -> _SourceResult:
                         hit, written, thought = (0 if n is None else n for n in (hit, written, thought))
                     if not _valid_numbers(inp, out, thought, hit, written) or (total is not None and not _valid_numbers(total)):
                         skipped += 1
-                        _mark_incomplete_bucket(incomplete, timestamp, tool, model)
                         continue
                     # Some ledgers already include thinking in output. Trust a
                     # supplied total only when it reconciles exactly with one variant.
@@ -2102,7 +2136,6 @@ def _collect_ledger(tool: str, candidates: list[Path]) -> _SourceResult:
                                                reasoning=thought, input_includes_cached=False)
                     if not counts or not 0 < counts.total <= MAX_TOKEN_VALUE or (total is not None and counts.total != total):
                         skipped += 1
-                        _mark_incomplete_bucket(incomplete, timestamp, tool, model)
                         continue
                     key = str(mid)
                     if key not in unique:
@@ -2112,7 +2145,7 @@ def _collect_ledger(tool: str, candidates: list[Path]) -> _SourceResult:
             failed += 1
     records = list(unique.values())
     status = "query_failed" if failed and not records else _source_status(bool(files), len(files), records)
-    return _SourceResult(records, status, len(files), skipped, incomplete)
+    return _SourceResult(records, status, len(files), skipped)
 
 
 def _kimi_default_model(root: Path) -> str:
@@ -3222,11 +3255,17 @@ def _antigravity_step(obj: dict[str, Any], path: Path, line_number: int) -> Usag
     if (type(step) is not int or not 0 <= step <= 2**63 - 1 or timestamp is None
             or not isinstance(model, str) or _model(model) == "unknown"):
         return None
-    raw, output, read, write = (obj.get("input_tokens"), obj.get("output_tokens"),
-                                obj.get("cache_read_tokens"), obj.get("cache_write_tokens", 0))
-    if any(type(n) is not int or not 0 <= n <= MAX_TOKEN_VALUE for n in (raw, output, read, write)):
-        return None
-    counts = UsageCounts(raw + read + write, output, read, write)
+    if any(key in obj for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")):
+        raw, output, read, write = (obj.get("input_tokens"), obj.get("output_tokens"),
+                                    obj.get("cache_read_tokens"), obj.get("cache_write_tokens", 0))
+        if any(type(n) is not int or not 0 <= n <= MAX_TOKEN_VALUE for n in (raw, output, read, write)):
+            return None
+        counts = UsageCounts(raw + read + write, output, read, write)
+    else:
+        nested = _first_nested(obj, ("usage", "usageMetadata"))
+        counts = _portable_usage(nested, input_includes_cached=True) if nested else None
+        if counts is None:
+            return None
     total = obj.get("total_tokens", counts.total)
     if type(total) is not int or total != counts.total or not 0 < total <= MAX_TOKEN_VALUE:
         return None
@@ -3291,11 +3330,15 @@ def _collect_result_usage_jsonl(
             counts = _portable_usage(usage_object, input_includes_cached=input_includes_cached)
             if counts is None or counts.total <= 0:
                 skipped += 1
-                if counts is None:
+                # An invalid Antigravity row must not suppress a valid
+                # database fallback for this session or another session.
+                if counts is None and tool != "Antigravity":
                     _mark_incomplete_bucket(incomplete, timestamp, tool, raw_model)
                 continue
             request_id = _first_string(obj.get("requestId"), obj.get("request_id"), obj.get("id"), obj.get("uuid"), result.get("id"))
-            session_id = _first_string(obj.get("sessionId"), obj.get("session_id"), result.get("sessionId"), path.stem) or path.stem
+            parent_id = (path.parents[2].name if tool == "Antigravity" and path.parent.name == "logs"
+                         and path.parent.parent.name == ".system_generated" else path.stem)
+            session_id = _first_string(obj.get("sessionId"), obj.get("session_id"), result.get("sessionId")) or parent_id
             identity = f"{session_id}|{request_id}" if request_id else f"{path}:{line_number}"
             if identity in seen:
                 continue

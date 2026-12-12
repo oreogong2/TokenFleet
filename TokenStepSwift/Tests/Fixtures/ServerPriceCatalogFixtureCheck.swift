@@ -63,7 +63,13 @@ struct ServerPriceCatalogFixtureCheck {
                 date: "2026-12-13", pricingVersion: "fixture")?.costUSD
             try expect(cost == (tool == "Antigravity" ? 3.0 : nil), "Gemini effort escaped tool scope")
         }
-        for invalid in [["tool": "*"], ["model": "gemini-4-carbon-xhigh"], ["cache_write_per_million": "0"]] {
+        for suffix in ["-20261212", "-2026-12-12"] {
+            try expect(rich.estimate(tool: "Antigravity", model: "gemini-4-neon-xhigh" + suffix, usage: single,
+                date: "2026-12-13", pricingVersion: "fixture") == nil, "unverified Gemini snapshot priced")
+        }
+        for invalid in [["tool": "*"], ["model": "gemini-4-carbon-xhigh"], ["cache_write_per_million": "0"],
+                        ["source_url": "https://aistudio.google.com/docs/pricing//"],
+                        ["source_url": "https://developers.openai.com/api/docs/pricing"]] {
             let bad = google.merging(invalid) { _, new in new }
             do {
                 _ = try ServerTokenPriceCatalog.decode(replacing(payload, ["prices": rows + [bad]]))
@@ -101,6 +107,10 @@ struct ServerPriceCatalogFixtureCheck {
         let day = snapshot.daily[0]
         var atomic = day.atomicUsage![0]
         try expect(index.estimate(atomic, date: day.date)?.costUSD == 1.25, "history index changed the estimate")
+        var stale = day
+        stale.pricingVersion = "previous-catalog"
+        let staleIndex = HistoryPricingIndex(days: [stale], pricing: context)
+        try expect(staleIndex.estimate(atomic, date: day.date) == nil, "mixed historical and current pricing")
         atomic.outputTokens += 1
         try expect(index.estimate(atomic, date: day.date) == nil, "stale estimate reused for changed counters")
         try expect(snapshot.totals.cost == 1.25, "source invoice overrides server estimate")

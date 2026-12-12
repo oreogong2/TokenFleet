@@ -128,7 +128,7 @@ class LocalDashboardTests(unittest.TestCase):
 
             value = dashboard_data(paths, client)
 
-            client.preview.assert_called_once_with(history_days=180)
+            client.preview.assert_called_once_with(history_days=365)
             self.assertEqual(value["today"]["total_tokens"], 20)
             self.assertEqual(value["week"]["tools"], {"Codex": 20})
             self.assertEqual(value["week"]["models"], {"gpt-5": 20})

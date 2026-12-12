@@ -83,10 +83,10 @@ struct CodexCumulativeFixtureCheck {
             let desktop = "Library/Application Support/Claude/local-agent-mode-sessions/user/org/local_1/"
             try write(desktop + "audit.jsonl", [assistant.replacingOccurrences(of: "msg_shared", with: "audit_only")])
             let final = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
-                "message": ["model": "claude-test", "stop_reason": "end_turn",
+                "requestId": "req", "message": ["id": "msg_final", "model": "claude-test", "stop_reason": "end_turn",
                             "usage": ["input_tokens": 5, "output_tokens": 2]]])
             let partial = jsonLine(["type": "assistant", "timestamp": "2026-12-12T12:01:00Z",
-                "uuid": "stable-entry", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+                "uuid": "stable-entry", "requestId": "req", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
             try write(desktop + ".claude/projects/a/agent.jsonl", [assistant, final])
             try write(".claude/projects/b/partial.jsonl", [partial, assistant])
             try write(".claude/projects/another/fork.jsonl", [assistant, final])
@@ -116,6 +116,25 @@ struct CodexCumulativeFixtureCheck {
             let step: [String: Any] = ["type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
                 "step_index": 0, "created_at": time, "model": "gemini-4-neon-xhigh",
                 "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50]
+            let other = final.replacingOccurrences(of: "msg_final", with: "msg_other")
+                .replacingOccurrences(of: "stable-entry", with: "other-entry")
+            try write("solo/a.jsonl", [partial, final, other])
+            let solo = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: [home.appendingPathComponent("solo")])
+            try expectEqual(solo.totals.tokens, 14, "enrich UUID without merging distinct response IDs")
+            let bridge = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
+                "message": ["id": "msg_final", "model": "claude-test", "usage": ["input_tokens": 2]]])
+            let earliest = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
+                "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            try write("serial/b.jsonl", [earliest, bridge, final.replacingOccurrences(of: "stable-entry", with: "new")])
+            let serial = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: [home.appendingPathComponent("serial")])
+            try expectEqual(serial.totals.tokens, 7, "an intermediate ID must bridge a change of UUID")
+            let row = ["role": "assistant", "timestamp": time, "model": "qoder-test",
+                       "usage": ["input_tokens": 10, "output_tokens": 2]] as [String: Any]
+            try write("qoder/one.jsonl", [jsonLine(row), jsonLine(row.merging(["type": "session_summary"]) { _, v in v }),
+                jsonLine(row.merging(["isCumulative": true]) { _, v in v })])
+            let qoder = UsageCollector.collectUsageSnapshotForTests(qoderRootURL: home.appendingPathComponent("qoder"),
+                includeExperimentalAgentSources: true)
+            try expectEqual(qoder.totals.tokens, 12, "Qoder ignores cumulative session summaries")
             let bad: [[String: Any]] = [["status": "RUNNING"], ["source": "SYSTEM"], ["type": "CHECKPOINT"],
                 ["input_tokens": true], ["cache_read_tokens": -1], ["total_tokens": 10], ["model": ""],
                 ["input_tokens": 1.5], ["status": "ERROR"], ["created_at": "invalid"]]
@@ -148,11 +167,23 @@ struct CodexCumulativeFixtureCheck {
             for path in ["cli/conversations/first.db", "cli/conversations/third.db", "ide/conversations/third.db"] {
                 try createDatabase(home.appendingPathComponent(path), dbSQL)
             }
+            let nested: [String: Any] = ["type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                "step_index": 25, "model": "gemini-4-neon-xhigh", "created_at": time,
+                "usageMetadata": ["promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12]]
+            let generic = nested.merging(["type": "response", "id": "local"]) { _, new in new }
+            let invalid = generic.merging(["usageMetadata": ["promptTokenCount": 10,
+                "candidatesTokenCount": 2, "totalTokenCount": 1000]]) { _, new in new }
+            try write("ide/brain/third" + file, [jsonLine(invalid)])
+            for session in ["first", "second"] {
+                try write("ide/brain/" + session + file, [jsonLine(step), jsonLine(nested), jsonLine(generic),
+                    jsonLine(nested.merging(["status": "RUNNING", "step_index": 26]) { _, new in new }),
+                    jsonLine(nested.merging(["input_tokens": -1, "step_index": 27]) { _, new in new })])
+            }
             let ag = UsageCollector.collectUsageSnapshotForTests(
                 antigravityRootURLs: ["cli", "ide"].map { home.appendingPathComponent($0 + "/brain") },
                 includeExperimentalAgentSources: true)
-            try expectEqual(ag.totals.tokens, 205, "two completed steps and two database-only generations")
-            try expectEqual(ag.sources["Antigravity"]?.records, 4, "deduplicate by session, step and response")
+            try expectEqual(ag.totals.tokens, 253, "flat and nested steps, session-local result IDs, database fallback")
+            try expectEqual(ag.sources["Antigravity"]?.records, 8, "deduplicate by session, step and response")
         }
     }
 
@@ -208,6 +239,7 @@ struct CodexCumulativeFixtureCheck {
                 try createDatabase(home.appendingPathComponent(name), """
                 CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
                 INSERT INTO message VALUES ('m1','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":15,"write":1}}}');
+                INSERT INTO message VALUES ('zero','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":0,"output":0}}');
                 INSERT INTO message VALUES ('bad','two','{"role":"user","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":100,"output":3}}');
                 """)
             }
@@ -215,10 +247,10 @@ struct CodexCumulativeFixtureCheck {
             try createDatabase(ledger, """
             CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY,msg_id TEXT,session_id TEXT,ts INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,raw TEXT);
             INSERT INTO local_runtime_token_usage VALUES
-            (1,'m1','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
-            (2,'m1','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
-            (3,'m2','s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
-            (4,'bad','s2',1797076800070,'bad-model',100,10,5,8,2,'{"totalTokens":1000}');
+            (1,'3','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+            (2,'3','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+            (3,NULL,'s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
+            (4,'bad','s2',1797076800070,'mm-test',100,10,5,8,2,'{"totalTokens":1000}');
             """)
             let original = try Data(contentsOf: ledger)
             for ext in ["rooveterinaryinc.roo-cline", "kilocode.kilo-code"] {
@@ -264,6 +296,88 @@ struct CodexCumulativeFixtureCheck {
             let suffix = owner == physical ? owner : owner + "_" + physical
             let path = try writeSession(home: home, filename: "rollout-2026-11-17T00-00-00-" + suffix + ".jsonl", lines: lines)
             return (path, ["thread_id": physical, "end_ordinal_exclusive": start + items.count, "end_byte_offset": try Data(contentsOf: path).count])
+        }
+        try withFixtureHome("history-default-window") { home in
+            let defaults = try JSONDecoder().decode(TokenStepSettings.self, from: Data("{}".utf8))
+            try expectEqual(defaults.historyDays, 365, "missing settings default to one year")
+            let shorter = try JSONDecoder().decode(TokenStepSettings.self, from: Data(#"{"history_days":30}"#.utf8))
+            try expectEqual(shorter.historyDays, 30, "preserve a saved custom window")
+            let (first, _) = try segment(home, owner, [usage(10, day: "2025-12-12"),
+                usage(25, day: "2025-12-13"), usage(40, day: "2026-12-12")])
+            let now = ISO8601DateFormatter().date(from: "2026-12-12T12:00:00Z")!
+            let window = UsageCollector.collectUsageSnapshotForTests(codexRoots: [first.deletingLastPathComponent()],
+                historyDays: defaults.historyDays, now: now)
+            try expectEqual(window.totals.tokens, 30, "include day 365 and today, exclude day 366")
+        }
+        try withFixtureHome("history-mirrored-parent") { home in
+            let (first, base) = try segment(home, owner, [usage(100)])
+            _ = try segment(home, next, [usage(108)], base: base)
+            let mirror = home.appendingPathComponent("work/sessions", isDirectory: true)
+            try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
+            let twin = mirror.appendingPathComponent(first.lastPathComponent)
+            try FileManager.default.copyItem(at: first, to: twin)
+            let roots = [first.deletingLastPathComponent(), mirror]
+            func samples() -> [UsageSnapshot] {
+                [UsageCollector.collectUsageSnapshotForTests(codexRoots: roots),
+                 UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))]
+            }
+            for snapshot in samples() + samples() {
+                try expectEqual(snapshot.totals.tokens, 108, "byte-identical ancestors are one physical segment")
+                guard snapshot.daily.flatMap({ $0.atomicUsage ?? [] }).allSatisfy(\.breakdownComplete)
+                else { throw FixtureFailure("verified mirrors must not block upload") }
+            }
+            let text = try String(contentsOf: first, encoding: .utf8)
+            let changed = text.replacingOccurrences(of: "100", with: "101")
+            guard text != changed else { throw FixtureFailure("conflict fixture did not change") }
+            try changed.write(to: twin, atomically: true, encoding: .utf8)
+            for snapshot in samples() {
+                guard !snapshot.daily.flatMap({ $0.atomicUsage ?? [] }).contains(where: \.breakdownComplete)
+                else { throw FixtureFailure("conflicting ancestors leaked an exact bucket") }
+            }
+        }
+        try withFixtureHome("history-different-sampling") { home in
+            let (first, _) = try segment(home, owner, [usage(100), usage(120)])
+            let (twin, _) = try segment(home.appendingPathComponent("work"), owner, [usage(100), usage(110), usage(120)])
+            let roots = [first, twin].map { $0.deletingLastPathComponent() }
+            let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots)
+            try expectEqual(full.totals.tokens, 120, "do not add overlapping deltas from different mirrors")
+            for _ in 1...2 {
+                let warm = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+                try expectEqual(warm.totals.tokens, 120, "one contribution per physical rollout")
+            }
+        }
+        try withFixtureHome("fork-switch-roots") { home in
+            let child = try writeSession(home: home, filename: "child.jsonl", lines: [
+                sessionMeta(id: "c", timestamp: "2026-11-17T11:00:00Z", parentID: "p"),
+                turnContext(model: "gpt-6-sol", timestamp: "2026-11-17T11:00:00Z"),
+                tokenCount(timestamp: "2026-11-17T11:00:01Z", cumulative: vector(total: 100), last: nil),
+                tokenCount(timestamp: "2026-11-17T11:00:02Z", cumulative: vector(total: 108), last: nil)
+            ])
+            let parent = try writeSession(home: home.appendingPathComponent("other"), filename: "parent.jsonl", lines: [
+                sessionMeta(id: "p", timestamp: "2026-11-17T10:00:00Z"),
+                turnContext(model: "gpt-6-sol", timestamp: "2026-11-17T10:00:00Z"),
+                tokenCount(timestamp: "2026-11-17T10:00:01Z", cumulative: vector(total: 100), last: nil)
+            ])
+            for enabled in [true, false, false, true] {
+                let roots = (enabled ? [child, parent] : [child]).map { $0.deletingLastPathComponent() }
+                let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots)
+                let warm = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+                try expectEqual(full.totals.tokens, 108, "live roots define the fork baseline")
+                try expectEqual(warm.totals.tokens, full.totals.tokens, "disabled parents cannot set a cached baseline")
+            }
+            let db = home.appendingPathComponent("cache.sqlite")
+            // Simulate an old cache where a removed parent left an 8-token child.
+            try createDatabase(db, "DELETE FROM codex_sessions WHERE session_id='p'; DELETE FROM cache_meta WHERE key='live_fork_baselines';")
+            let forkOnly = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                codexRoots: [child.deletingLastPathComponent()], cacheURL: db,
+                ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+            try expectEqual(forkOnly.totals.tokens, 108, "prior cache cannot retain stale parent deductions")
         }
         func compressedCopy(_ path: URL) throws -> URL {
             let raw = try Data(contentsOf: path)

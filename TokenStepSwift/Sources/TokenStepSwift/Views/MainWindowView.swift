@@ -126,7 +126,13 @@ struct MainWindowView: View {
                             appState.dismissPricingReestimationNotice()
                         }
                     }
-                    detailView
+                    if appState.hasUsageSnapshot || navigation.section == .community {
+                        detailView
+                    } else if appState.isLoadingSnapshot || appState.isRefreshing {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 180)
+                    } else {
+                        Text(appState.usageStatusText).foregroundStyle(.secondary)
+                    }
                 }
                 .frame(maxWidth: 920, alignment: .leading)
 
@@ -155,9 +161,9 @@ struct MainWindowView: View {
                 HStack(spacing: 10) {
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(appState.isRefreshing ? Color.secondary.opacity(0.7) : Color.tokenGreen)
+                            .fill(appState.isRefreshing || !appState.hasUsageSnapshot ? Color.secondary.opacity(0.7) : Color.tokenGreen)
                             .frame(width: 7, height: 7)
-                        Text(appState.isRefreshing ? L("同步中") : L("已同步"))
+                        Text(appState.usageStatusText)
                             .font(.callout.weight(.bold))
                     }
                             .padding(.horizontal, 10)
@@ -172,6 +178,7 @@ struct MainWindowView: View {
                         copyAction: copyCurrentPageScreenshot,
                         saveAction: saveCurrentPageScreenshot
                     )
+                    .disabled(!appState.hasUsageSnapshot && navigation.section != .community)
                 }
 
                 Text("\(L("更新")) \(TokenStepFormat.generatedTime(appState.snapshot.generatedAt))")

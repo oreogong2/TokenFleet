@@ -83,7 +83,8 @@ TokenFleet 把分散在不同 AI 工具里的用量汇成一份本地日志，�
 - ZCode：只读 `~/.zcode/cli/db/db.sqlite` 的独立 `model_usage` 用量表，不读取会话 transcript，也不读取 ZCode Coding Plan 剩余额度；macOS 随默认开启的实验总开关采集，Windows 在数据库存在时默认采集且不受该开关控制。
 - CC Switch（macOS）：实验支持，读取本机 `proxy_request_logs` 中成功且 token 数大于 0 的请求行。
 - 主流 Agent 实验来源（macOS 与 Windows）：Hermes Agent、WorkBuddy、CodeBuddy、Qoder（含国内版）、Kimi Code / Work、OpenCode、Grok Build、Qwen Code、Gemini CLI、MiMo Code、MiniMax Code、Roo Code、旧版 Kilo Code 扩展、Cline、GitHub Copilot CLI／Chat、Antigravity、Droid、dsh、Pi 与 OpenClaw；总开关默认开启且可随时关闭，只抽取本地精确 usage 元数据。Copilot OTel 仍需用户自行开启 exporter。
-- Cursor（macOS 与 Windows）：个人账号从 Cursor Dashboard 主动导入 Usage CSV；TokenFleet 不读取 Cursor 登录态，也不自动扫描下载目录。手动导入记录使用客户端正常历史窗口，不受自动实验来源的 180 天上限影响。
+- macOS 新安装和 Windows 默认统计最近 365 天（含今天）。已有的 macOS 统计天数设置会保留。补计范围以本机可读取的历史记录为准，开启同步后个人总量和排名可能变化。
+- Cursor（macOS 与 Windows）：个人账号从 Cursor Dashboard 主动导入 Usage CSV；TokenFleet 不读取 Cursor 登录态，也不自动扫描下载目录。手动导入记录使用客户端正常历史窗口，不受自动实验来源的 365 天上限影响。
 - 额度显示：Codex 读取本机 Codex 账户限额；Claude Code 会在本机读取 Claude Code 钥匙串凭证，并请求 Anthropic usage 接口获取 5 小时 / 7 天剩余额度。
 - Windows 10/11 参赛端：读取 Codex、Claude Code 本地 JSONL、默认采集的 ZCode 独立用量 SQLite，以及默认开启的 21 个自动实验来源；用当前用户 DPAPI 保护设备 secret，通过计划任务自动同步，并提供本机统计页、预览、状态、手动同步和打开公榜命令。
 

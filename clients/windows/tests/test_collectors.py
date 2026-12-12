@@ -151,7 +151,7 @@ def _pi_message(entry_id: str, _session_id: str, model: str) -> dict:
 
 
 class _LedgerClock(datetime):
-    # Keep fixed SQLite and binary generation timestamps inside the 180-day window.
+    # Keep fixed SQLite and binary generation timestamps inside the default history window.
     @classmethod
     def now(cls, tz=None):
         return cls(2026, 12, 13, 0, 0, tzinfo=timezone.utc).astimezone(tz)
@@ -262,11 +262,12 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(result.diagnostics.source_status["ZCode"], "ok")
             self.assertEqual(result.diagnostics.source_status["Cursor"], "ok")
 
-    def test_experimental_sources_are_capped_at_180_days_and_paths_are_disclosed(self) -> None:
+    def test_365_day_default_and_experimental_cap_and_disclosed_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
-            recent = datetime.now(timezone.utc) - timedelta(days=30)
-            old = datetime.now(timezone.utc) - timedelta(days=181)
+            today = datetime.now(collectors_module.SHANGHAI)
+            recent = today - timedelta(days=364)
+            old = today - timedelta(days=365)
             cursor_archive = home / "cursor-usage.json"
             cursor_archive.write_text(
                 json.dumps(
@@ -314,6 +315,9 @@ class CollectorTests(unittest.TestCase):
                 ],
             )
 
+            default = collect_usage(home, include_experimental=True, cursor_archive=cursor_archive)
+            self.assertEqual({b["tool"]: _bucket_total(b) for b in default.buckets}, {"Qwen Code": 15})
+            self.assertEqual(collect_usage(home, history_days=180, include_experimental=True).total_tokens, 0)
             result = collect_usage(
                 home,
                 history_days=366,
@@ -1350,14 +1354,15 @@ class CollectorTests(unittest.TestCase):
             for tool, sql in (("MiMo Code", """
 CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
 INSERT INTO message VALUES ('m1','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":15,"write":1}}}');
+INSERT INTO message VALUES ('zero','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":0,"output":0}}');
 INSERT INTO message VALUES ('bad','two','{"role":"user","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":100,"output":3}}');
 """), ("MiniMax Code", """
 CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY,msg_id TEXT,session_id TEXT,ts INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,raw TEXT);
 INSERT INTO local_runtime_token_usage VALUES
-(1,'m1','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
-(2,'m1','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
-(3,'m2','s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
-(4,'bad','s2',1797076800070,'bad-model',100,10,5,8,2,'{"totalTokens":1000}');
+(1,'3','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+(2,'3','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+(3,NULL,'s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
+(4,'bad','s2',1797076800070,'mm-test',100,10,5,8,2,'{"totalTokens":1000}');
 """)):
                 for filename in paths[tool]:
                     db = Path(filename)
@@ -1422,6 +1427,32 @@ INSERT INTO local_runtime_token_usage VALUES
             self.assertEqual({b["tool"]: _bucket_total(b) for b in result.buckets},
                              {"Kimi": 44, "Qoder": 22, "Claude Code": 11})
 
+    def test_old_files_do_not_crowd_out_recent_sessions_or_desktop_directories(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            now = datetime.now(timezone.utc).isoformat()
+            root = home / ".codex/sessions"
+            for i in range(4):
+                write_jsonl(root / f"{i}.jsonl", [])
+            paths = list(root.rglob("*.jsonl"))
+            for path in paths[:-1]:
+                os.utime(path, (1, 1))
+            write_jsonl(paths[-1], [
+                {"type": "session_meta", "timestamp": now, "payload": {"id": "active"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {"type": "event_msg", "timestamp": now, "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}}}}])
+            desktop = home / "AppData/Roaming/Claude/local-agent-mode-sessions/a/b"
+            desktop.mkdir(parents=True)
+            for n in range(512):
+                (desktop / f"local_{n}.json").touch()
+            write_jsonl(desktop / "local_z/.claude/projects/x/log.jsonl", [
+                {"type": "assistant", "uuid": "u", "timestamp": now,
+                 "message": {"model": "claude-test", "usage": {"input_tokens": 12}}}])
+            with mock.patch.object(collectors_module, "MAX_SOURCE_FILES", 2):
+                self.assertEqual(collect_usage(home).total_tokens, 10)
+                self.assertEqual(collect_usage(home, include_experimental=True).total_tokens, 22)
+
     def test_native_provider_homes_are_opt_in_and_deduplicated(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
             home = Path(directory).resolve()
@@ -1465,7 +1496,8 @@ INSERT INTO local_runtime_token_usage VALUES
             desktop = home / "AppData/Local/Packages/Claude_example/LocalCache/Roaming/Claude"
             nested = desktop / "local-agent-mode-sessions/user/org/local_1"
             write_jsonl(nested / "audit.jsonl", [dict(chat, message=dict(chat["message"], id="ignore"))])
-            completed = {"type": "assistant", "timestamp": now, "uuid": "stable-entry", "message": {
+            completed = {"type": "assistant", "timestamp": now, "uuid": "stable-entry", "requestId": "req", "message": {
+                "id": "msg_final",
                 "model": "claude-test", "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2},
             }}
             partial = dict(completed, message={"model": "claude-test", "usage": {"input_tokens": 1}})
@@ -1477,6 +1509,25 @@ INSERT INTO local_runtime_token_usage VALUES
             result = collect_usage(home, include_experimental=True)
             self.assertEqual(result.total_tokens, 419)
             self.assertEqual({row["tool"] for row in result.buckets}, {"Codex", "Claude Code"})
+
+    def test_claude_enriched_id_uses_unique_uuid_and_preserves_distinct_responses(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory)
+            msg = {"model": "m", "usage": {"input_tokens": 12}, "stop_reason": "end_turn"}
+            row = {"type": "assistant", "timestamp": datetime.now(timezone.utc).isoformat(),
+                   "requestId": "req", "uuid": "one"}
+            partial = dict(row, message={"model": "m", "usage": {"input_tokens": 1}})
+            completed = dict(row, message=dict(msg, id="r1"))
+            other = dict(row, uuid="two", message=dict(msg, id="r2"))
+            for records in ([partial, completed, other], [other, completed, partial]):
+                write_jsonl(home / ".claude/projects/a/single.jsonl", records)
+                self.assertEqual(collect_usage(home).total_tokens, 24)
+
+            partial.pop("requestId")
+            bridge = dict(partial, message=dict(partial["message"], id="r1"))
+            final = dict(partial, uuid="final", message=dict(msg, id="r1"))
+            write_jsonl(home / ".claude/projects/a/single.jsonl", [partial, bridge, final])
+            self.assertEqual(collect_usage(home).total_tokens, 12)
 
     @mock.patch.object(collectors_module, "datetime", _LedgerClock)
     def test_antigravity_database_only_session_and_transcript_precedence(self) -> None:
@@ -1510,6 +1561,11 @@ INSERT INTO gen_metadata VALUES
             write_jsonl(home / ".gemini/antigravity/brain/first/.system_generated/logs/transcript.jsonl", [step])
             self.assertEqual(collect_usage(home).total_tokens, 0)
             result = collect_usage(home, include_experimental=True)
+            invalid = {"type": "response", "created_at": step["created_at"], "model": step["model"],
+                       "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 1000}}
+            write_jsonl(home / ".gemini/antigravity/brain/second/.system_generated/logs/transcript.jsonl", [invalid])
+            self.assertEqual(result.total_tokens, 145)
+            result = collect_usage(home, include_experimental=True)
             self.assertEqual(result.total_tokens, 145)
             self.assertEqual(result.buckets[0]["tool"], "Antigravity")
             self.assertEqual(result.diagnostics.source_status["Antigravity"], "ok")
@@ -1535,6 +1591,16 @@ INSERT INTO gen_metadata VALUES
             self.assertEqual(len(result.buckets), 1)
             self.assertEqual(result.buckets[0]["model"], "gemini-4-neon-xhigh")
             self.assertEqual(result.buckets[0]["cache_read_tokens"], 100)
+
+            nested = {k: v for k, v in step.items() if not k.endswith("_tokens")}
+            nested.update(step_index=25, usageMetadata={"promptTokenCount": 10, "candidatesTokenCount": 2,
+                                                         "totalTokenCount": 12})
+            generic = dict(nested, type="response", id="local")
+            for session in ("first", "second"):
+                write_jsonl(root / "antigravity/brain" / session / filename,
+                            [step, nested, generic, dict(nested, step_index=26, status="RUNNING"),
+                             dict(nested, step_index=27, input_tokens=-1)])
+            self.assertEqual(collect_usage(home, include_experimental=True).total_tokens, 168)
 
     def test_copilot_preference_antigravity_and_droid_cumulative_barriers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

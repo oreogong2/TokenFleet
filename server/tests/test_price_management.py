@@ -597,6 +597,9 @@ def test_gemini_verified_scopes(model, tool):
     {'model': 'gemini-4-neon-high-20261212'}, {'model': 'gemini-2.5-flash'},
     {'model': 'google/gemini-4-neon'}, {'model': 'gemini-4-neon'},
     {'tool': '*'}, {'tool': 'Cursor'}, {'cache_write_per_million': '0'},
+    {'source_url': 'https://aistudio.google.com/docs/pricing//'},
+    {'source_url': 'https://aistudio.google.com:0/docs/pricing'},
+    {'source_url': 'https://AISTUDIO.google.com/docs/pricing'},
     {'source_url': 'https://aistudio.google.com/docs/models'},
     {'source_url': 'https://aistudio.google.com.example.org/docs/pricing'},
     {'source_url': 'https://developers.openai.com/api/docs/pricing'},
@@ -617,7 +620,10 @@ def test_gemini_opt_in_catalog_and_astra_price_backfill(harness):
     report = harness.usage_payload()
     buckets = [('Antigravity', 'gemini-4-neon-high'), ('Other', 'gemini-4-neon-high'),
                ('Antigravity', 'gemini-4-hydrogen-tiered-high'), ('Codex', 'gpt-6.3-astra'),
-               ('Codex', 'chatgpt/gpt-6.3-astra')]
+               ('Codex', 'chatgpt/gpt-6.3-astra'),
+               ('Antigravity', 'gemini-4-neon-high-20261212'),
+               ('Antigravity', 'gemini-4-neon-high-2026-12-12'),
+               ('Other', 'gemini-4-neon-low')]
     report['buckets'] = [dict(report['buckets'][0], tool=tool, model=model, input_tokens=1000000,
                               output_tokens=1000000, cache_read_tokens=1000000, cache_write_tokens=0)
                          for tool, model in buckets]
@@ -638,7 +644,12 @@ def test_gemini_opt_in_catalog_and_astra_price_backfill(harness):
     with harness.session_factory() as session:
         rows = session.scalars(select(DailyUsage).where(DailyUsage.device_id == device.id)).all()
         assert {(r.tool, r.model): r.cost_microunits for r in rows} == dict(
-            zip(buckets, (18150000, None, None, 48400000, None)))
+            zip(buckets, (18150000, None, None, 48400000, None, None, None, None)))
+    # A different tool cannot establish the start date of an Antigravity price.
+    absent = payload(tool='Antigravity', model='gemini-4-neon-low', cache_write_per_million=None,
+                     source_url='https://aistudio.google.com/docs/pricing/')
+    rejected = harness.client.post('/api/v1/price-management/versions', headers=headers, json=absent)
+    assert rejected.status_code == 422 and 'first appearance' in rejected.text
     path = '/api/v1/public/price-catalog'
     legacy = harness.client.get(path)
     rich = harness.client.get(path + '?include_gemini=1', headers={'If-None-Match': legacy.headers['etag']})

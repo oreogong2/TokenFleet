@@ -365,7 +365,7 @@ enum DataService {
     static func collectorHelperQualityOfServiceForTests() -> QualityOfService {
         collectorHelperProcess(
             helperURL: URL(fileURLWithPath: "/usr/bin/true"),
-            historyDays: 180,
+            historyDays: TokenStepSettings.defaults.historyDays,
             force: false
         ).qualityOfService
     }

@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from .client import TokenFleetClient
 from .collectors import experimental_scan_paths, import_cursor_csv, remove_cursor_import
-from .constants import ACCOUNTING_TIMEZONE, LOCAL_DASHBOARD_HOST, LOCAL_DASHBOARD_PORT
+from .constants import ACCOUNTING_TIMEZONE, DEFAULT_HISTORY_DAYS, LOCAL_DASHBOARD_HOST, LOCAL_DASHBOARD_PORT
 from .credential import CredentialStore
 from .paths import ClientPaths, default_source_home
 from .settings import SettingsStore
@@ -137,7 +137,7 @@ def dashboard_data(paths: ClientPaths, client: TokenFleetClient) -> dict[str, An
     except RuntimeError:
         identity_error = "机器身份需要确认，请检查本机连接状态"
     settings = SettingsStore(paths.settings).load()
-    collection = client.preview(history_days=180)
+    collection = client.preview(history_days=DEFAULT_HISTORY_DAYS)
     # The accounting timezone is fixed at UTC+8; converting from the instant
     # prevents the Windows system timezone from changing TokenFleet day keys.
     today = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).date()

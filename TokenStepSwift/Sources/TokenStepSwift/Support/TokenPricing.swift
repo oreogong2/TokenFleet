@@ -98,10 +98,12 @@ struct ServerTokenPriceCatalog: Decodable {
               result.prices.allSatisfy({ row in
                   guard let source = URLComponents(string: row.sourceUrl) else { return false }
                   let google = source.host == "aistudio.google.com"
+                  guard google == row.model.hasPrefix("gemini-") else { return false }
                   if google {
                       let base = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
                       let effort = #"^gemini-4-((carbon|neon|hydrogen)-(low|medium|high)|(neon|hydrogen)-xhigh)$"#
-                      guard source.path == "/docs/pricing" || source.path == "/docs/pricing/",
+                      guard ["https://aistudio.google.com/docs/pricing",
+                             "https://aistudio.google.com/docs/pricing/"].contains(row.sourceUrl),
                             row.cacheWritePerMillion == nil,
                             (row.tool == "*" && base.contains(row.model))
                                 || (row.tool == "Antigravity" && row.model.range(of: effort, options: .regularExpression) != nil)
@@ -160,7 +162,7 @@ struct ServerTokenPriceCatalog: Decodable {
                 break
             }
         }
-        if let range = name.range(of: "-(20[0-9]{2}-[0-9]{2}-[0-9]{2}|20[0-9]{6})$", options: .regularExpression) {
+        if !name.hasPrefix("gemini-"), let range = name.range(of: "-(20[0-9]{2}-[0-9]{2}-[0-9]{2}|20[0-9]{6})$", options: .regularExpression) {
             let stamp = String(name[range].dropFirst())
             let day: String
             if stamp.count == 8 {
@@ -293,6 +295,7 @@ struct HistoryPricingIndex {
     init(days: [DailyUsage] = [], pricing: TokenPriceCatalogCache.Context? = nil) {
         guard let pricing else { return }
         for day in days {
+            if let version = day.pricingVersion, version != pricing.pricingVersion { continue }
             for row in day.atomicUsage ?? [] {
                 let key = Key(row, date: day.date)
                 estimates[key] = pricing.estimate(tool: key.tool, model: key.model, usage: key.usage, date: key.date)

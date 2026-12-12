@@ -2,10 +2,46 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+// Coalesce requests while the initial cache, a collection, or a prior
+// upload is outstanding. Never retain the snapshot or carry a force request
+// to a different enrollment.
+struct PendingTeamUsageSync {
+    private var request: (device: String, force: Bool)?
+    private var deferred = false
+
+    mutating func enqueue(device: String, force: Bool) {
+        deferred = false
+        request = (device, force || (request?.device == device && request?.force == true))
+    }
+
+    // A changing source invalidates the skip checkpoint, not the persisted
+    // snapshot. Don't drain a timer tick in the middle of that collection.
+    // A new timer tick or a completed stable pass can use validated buckets
+    // even on machines that append logs on every pass.
+    mutating func deferUntilNextRequest() -> Bool {
+        guard request != nil else { return false }
+        deferred = true
+        return true
+    }
+
+    mutating func take(device: String?, busy: Bool) -> Bool? {
+        guard request?.device == device else { request = nil; return nil }
+        guard !busy, !deferred else { return nil }
+        defer { request = nil }
+        return request?.force
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published private(set) var snapshot: UsageSnapshot = .empty
     private(set) var historyPricing = HistoryPricingIndex()
+    @Published private(set) var isLoadingSnapshot = true
+    @Published private(set) var credentialStorageAvailable = false
+    private var pendingSync = PendingTeamUsageSync()
+    #if TOKENSTEP_TESTING
+    private var renderingFixture = false
+    #endif
     private var initialSnapshotTask: Task<Void, Never>?
     private var pendingForegroundRefresh = false
     @Published private(set) var settings: TokenStepSettings = .defaults
@@ -84,11 +120,18 @@ final class AppState: ObservableObject {
     }
 
     #if TOKENSTEP_TESTING
-    convenience init(testingCommunityServerOrigin rawValue: String) {
-        self.init(
-            communityServerOrigin:
-                TeamSyncCommunityServerConfiguration.explicitTestingOrigin(rawValue)
-        )
+    // Render fixtures only consume the files they seeded. Do not bootstrap
+    // quota readers, Keychain, autostart, timers, or the live sync service.
+    init(renderFixtureOrigin rawValue: String?) {
+        fixedCommunityServerOrigin = rawValue.flatMap {
+            TeamSyncCommunityServerConfiguration.explicitTestingOrigin($0)
+        }
+        renderingFixture = true
+        credentialStorageAvailable = true
+        settings = DataService.loadSettings()
+        TokenStepLocalization.apply(settings.language)
+        TokenStepThemeRuntime.apply(settings.theme)
+        startSnapshotLoad()
     }
     #endif
 
@@ -300,11 +343,12 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled else { return }
             // Constructing the live service checks the signature and Keychain.
             // Keep this work off the main actor, including its first initialization.
-            let loadedState = await Task.detached(priority: .utility) {
-                await TeamSyncService.live.loadState()
+            let (loadedState, available) = await Task.detached(priority: .utility) {
+                (await TeamSyncService.live.loadState(), TeamSyncCredentialStorageAvailability.isAvailable)
             }.value
             guard !Task.isCancelled else { return }
             teamSyncStateLoadTask = nil
+            credentialStorageAvailable = available
             guard !isTeamSyncing, teamSyncState == nil else { return }
             teamSyncState = loadedState
             if teamSyncState?.isEnrolled != true {
@@ -351,10 +395,13 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.applyCachedUsage(cached)
             self.initialSnapshotTask = nil
+            self.isLoadingSnapshot = false
+            if self.teamSyncState != nil { self.configureTeamSyncTimer() }
             if self.pendingForegroundRefresh {
                 self.pendingForegroundRefresh = false
                 self.refreshForForeground()
             }
+            self.startPendingSyncIfReady()
         }
     }
 
@@ -362,9 +409,18 @@ final class AppState: ObservableObject {
         await initialSnapshotTask?.value
     }
 
+    var hasUsageSnapshot: Bool {
+        !isLoadingSnapshot && (snapshot.generatedAt != nil || !snapshot.daily.isEmpty)
+    }
+
+    var usageStatusText: String {
+        if isLoadingSnapshot { return L("正在读取用量") }
+        if isRefreshing { return L("同步中") }
+        return hasUsageSnapshot ? L("已同步") : L("暂无用量数据")
+    }
+
     var snapshotForSync: UsageSnapshot? {
-        guard initialSnapshotTask == nil, snapshot.generatedAt != nil || !snapshot.daily.isEmpty else { return nil }
-        return snapshot
+        hasUsageSnapshot ? snapshot : nil
     }
 
     #if TOKENSTEP_TESTING
@@ -388,6 +444,9 @@ final class AppState: ObservableObject {
     }
 
     func refresh(forceCollection: Bool = true) {
+        #if TOKENSTEP_TESTING
+        guard !renderingFixture else { return }
+        #endif
         guard !isRefreshing else {
             if forceCollection {
                 pendingRefreshAfterCurrent = true
@@ -439,6 +498,8 @@ final class AppState: ObservableObject {
             if collectionSucceeded, outcome != .updatedWhileSourcesChanged {
                 lastUsageObservedAt = Date()
                 syncTeamUsage(force: false)
+            } else if pendingSync.deferUntilNextRequest() {
+                configureTeamSyncTimer()
             }
             isRefreshing = false
             if pendingRefreshAfterCurrent {
@@ -447,10 +508,14 @@ final class AppState: ObservableObject {
                 pendingForcedRefresh = false
                 refresh(forceCollection: force)
             }
+            startPendingSyncIfReady()
         }
     }
 
     func refreshForForeground(now: Date = Date()) {
+        #if TOKENSTEP_TESTING
+        guard !renderingFixture else { return }
+        #endif
         if initialSnapshotTask != nil {
             // Multiple surfaces can appear while the same snapshot is loading.
             pendingForegroundRefresh = true
@@ -482,6 +547,9 @@ final class AppState: ObservableObject {
     }
 
     func refreshCodexQuota(force: Bool = false, now: Date = Date()) {
+        #if TOKENSTEP_TESTING
+        guard !renderingFixture else { return }
+        #endif
         guard settings.showCodexQuota else {
             // @Published invalidates every observing view even on an equal assignment.
             if codexQuota != .unavailable { codexQuota = .unavailable }
@@ -709,6 +777,7 @@ final class AppState: ObservableObject {
             teamSyncActionError = TeamSyncProtocolError.communityServerUnavailable.localizedDescription
             return
         }
+        pendingSync = PendingTeamUsageSync()
         isTeamSyncing = true
         teamSyncActionError = nil
         Task {
@@ -729,6 +798,7 @@ final class AppState: ObservableObject {
                 teamSyncActionError = error.localizedDescription
                 isTeamSyncing = false
                 configureTeamSyncTimer()
+                startPendingSyncIfReady()
             }
         }
     }
@@ -738,7 +808,7 @@ final class AppState: ObservableObject {
             teamSyncActionError = TeamSyncProtocolError.communityServerUnavailable.localizedDescription
             return
         }
-        guard TeamSyncCredentialStorageAvailability.isAvailable else {
+        guard !enabled || credentialStorageAvailable else {
             teamSyncActionError = TeamSyncProtocolError.secureCredentialStorageUnavailable.localizedDescription
             return
         }
@@ -746,6 +816,7 @@ final class AppState: ObservableObject {
             teamSyncActionError = TeamSyncProtocolError.notEnrolled.localizedDescription
             return
         }
+        if !enabled { pendingSync = PendingTeamUsageSync() }
         settings.teamSyncEnabled = enabled
         saveSettingsAndReload()
         teamSyncActionError = nil
@@ -756,27 +827,46 @@ final class AppState: ObservableObject {
     }
 
     func syncTeamUsage(force: Bool) {
-        if let initialSnapshotTask {
-            Task { [weak self] in
-                await initialSnapshotTask.value
-                self?.syncTeamUsage(force: force)
-            }
-            return
-        }
-        guard let snapshotToSync = snapshotForSync,
-              let fixedCommunityServerOrigin,
-              TeamSyncCredentialStorageAvailability.isAvailable,
-              settings.teamSyncEnabled,
-              isCommunitySyncEnrollmentCompatible,
-              !isTeamSyncing
-        else {
+        #if TOKENSTEP_TESTING
+        guard !renderingFixture else { return }
+        #endif
+        guard settings.teamSyncEnabled, isCommunitySyncEnrollmentCompatible,
+              let device = teamSyncState?.devicePublicID else { return }
+        pendingSync.enqueue(device: device, force: force)
+        startPendingSyncIfReady()
+    }
+
+    private func startPendingSyncIfReady() {
+        let device = teamSyncState?.devicePublicID
+        guard let force = pendingSync.take(device: device, busy: isLoadingSnapshot || isRefreshing || isTeamSyncing),
+              let device, let fixedCommunityServerOrigin, settings.teamSyncEnabled,
+              isCommunitySyncEnrollmentCompatible, let state = teamSyncState,
+              !state.automaticRetryStopped || (force && TeamSyncManualRetryPolicy.allowsForceRetry(
+                  automaticRetryStopped: true, terminalReason: state.terminalReason))
+        else { return }
+        guard let snapshotToSync = snapshotForSync else {
+            if force { teamSyncActionError = L("暂无用量数据") }
+            configureTeamSyncTimer()
             return
         }
         isTeamSyncing = true
-        if force {
-            teamSyncActionError = nil
-        }
+        if force { teamSyncActionError = nil }
         Task {
+            defer {
+                isTeamSyncing = false
+                configureTeamSyncTimer()
+                startPendingSyncIfReady()
+            }
+            let available = await Task.detached(priority: .utility) {
+                TeamSyncCredentialStorageAvailability.isAvailable
+            }.value
+            guard settings.teamSyncEnabled, teamSyncState?.devicePublicID == device,
+                  isCommunitySyncEnrollmentCompatible else { return }
+            if credentialStorageAvailable != available { credentialStorageAvailable = available }
+            guard available else {
+                teamSyncActionError = TeamSyncProtocolError.secureCredentialStorageUnavailable.localizedDescription
+                return
+            }
             do {
                 let state = try await TeamSyncService.live.synchronize(
                     snapshot: snapshotToSync,
@@ -789,8 +879,6 @@ final class AppState: ObservableObject {
                 teamSyncState = await TeamSyncService.live.loadState()
                 teamSyncActionError = error.localizedDescription
             }
-            isTeamSyncing = false
-            configureTeamSyncTimer()
             refreshCommunityRank(force: true)
         }
     }
@@ -801,6 +889,7 @@ final class AppState: ObservableObject {
         // Stop every automatic path before touching the Keychain. If deletion
         // fails, keep the binding visible for an explicit retry but never
         // silently resume uploads.
+        pendingSync = PendingTeamUsageSync()
         settings.teamSyncEnabled = false
         saveSettingsAndReload()
         teamSyncTimer?.invalidate()
@@ -826,6 +915,9 @@ final class AppState: ObservableObject {
     }
 
     func refreshCommunityRank(force: Bool = false, now: Date = Date()) {
+        #if TOKENSTEP_TESTING
+        guard !renderingFixture else { return }
+        #endif
         if teamSyncStateLoadTask != nil, teamSyncState == nil {
             // A window can open before enrollment is known. Do not leave the rank
             // blank until the next foreground timer in that case.
@@ -858,6 +950,7 @@ final class AppState: ObservableObject {
                 TeamSyncCredentialStorageAvailability.isAvailable
             }.value
             guard teamSyncState?.devicePublicID == device else { return }
+            if credentialStorageAvailable != available { credentialStorageAvailable = available }
             guard available, isCommunitySyncEnrollmentCompatible else {
                 if communityRank != nil { communityRank = nil }
                 if communityRankError != nil { communityRankError = nil }
@@ -889,6 +982,9 @@ final class AppState: ObservableObject {
     }
 
     func refreshCommunityLeaderboard(force: Bool = false, now: Date = Date()) {
+        #if TOKENSTEP_TESTING
+        guard !renderingFixture else { return }
+        #endif
         guard let fixedCommunityServerOrigin,
               isCommunitySyncEnrollmentCompatible
         else {
@@ -1156,8 +1252,7 @@ final class AppState: ObservableObject {
               let state = teamSyncState,
               state.isEnrolled,
               isCommunitySyncEnrollmentCompatible,
-              !state.automaticRetryStopped,
-              TeamSyncCredentialStorageAvailability.isAvailable
+              !state.automaticRetryStopped
         else {
             return
         }
@@ -1165,6 +1260,8 @@ final class AppState: ObservableObject {
         let interval: TimeInterval
         if let nextAttemptAt = state.nextAttemptAt, nextAttemptAt > now {
             interval = max(1, nextAttemptAt.timeIntervalSince(now))
+        } else if !hasUsageSnapshot || !credentialStorageAvailable {
+            interval = 60
         } else if let lastSyncAt = state.lastSyncAt {
             interval = max(10, (15 * 60) - now.timeIntervalSince(lastSyncAt))
         } else {

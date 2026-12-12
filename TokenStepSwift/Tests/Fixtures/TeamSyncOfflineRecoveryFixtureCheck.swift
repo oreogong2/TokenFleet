@@ -119,7 +119,8 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
             credentialStore: FixtureCredentialStore(
                 values: ["fixture-server-device": "fixture-device-secret"]
             ),
-            stateStore: stateStore
+            stateStore: stateStore,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         let failureTime = Date(timeIntervalSince1970: 1_786_240_000)
 
@@ -185,8 +186,25 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
     #if TOKENFLEET_IMPORT_APP_MODULE
     @MainActor
     private static func checkStartupSnapshot() async throws {
+        var pending = PendingTeamUsageSync()
+        pending.enqueue(device: "one", force: true)
+        pending.enqueue(device: "one", force: false)
+        try expect(pending.take(device: "one", busy: true) == nil, "sync ran during collection")
+        try expect(pending.take(device: "one", busy: false) == true, "manual sync request lost")
+        try expect(pending.take(device: "one", busy: false) == nil, "duplicate queued sync")
+        pending.enqueue(device: "one", force: true)
+        try expect(pending.take(device: "two", busy: false) == nil, "request crossed enrollments")
+        pending.enqueue(device: "one", force: false)
+        try expect(pending.deferUntilNextRequest(), "timer lost during source changes")
+        try expect(pending.take(device: "one", busy: false) == nil, "source change triggered an immediate upload")
+        pending.enqueue(device: "one", force: false)
+        try expect(pending.take(device: "one", busy: false) == false, "active sources starved the independent timer")
+        try expect(!pending.deferUntilNextRequest(), "idle collector rescheduled the sync timer")
+
         let missing = AppState(isolatedSnapshotOnly: ())
+        try expect(missing.isLoadingSnapshot && !missing.hasUsageSnapshot, "startup exposed zero counters")
         await missing.waitForInitialSnapshot()
+        try expect(!missing.isLoadingSnapshot && missing.usageStatusText == L("暂无用量数据"), "missing cache shown as synced")
         try expect(missing.snapshotForSync == nil, "missing cache became a zero upload")
         try FileManager.default.createDirectory(at: AppPaths.usageJSON.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)

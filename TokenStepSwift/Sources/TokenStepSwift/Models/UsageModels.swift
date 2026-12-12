@@ -937,7 +937,7 @@ struct TokenStepSettings: Codable {
     static let defaults = TokenStepSettings(
         dailyGoalTokens: 100_000_000,
         refreshIntervalSeconds: 300,
-        historyDays: 180,
+        historyDays: 365,
         theme: .green,
         autoUpdateEnabled: true,
         askBeforeDownloadingUpdates: true,

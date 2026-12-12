@@ -37,9 +37,9 @@ issues a separate one-time code for every device.
   defaults on and can be disabled from the local dashboard or with
   `tokenfleet experimental disable`. Never-configured installs adopt the new
   default; an explicit prior choice is preserved. Automatic experimental history
-  is capped at 180 days.
+  is capped at 365 days.
 - Manual Cursor Usage CSV import. Cursor is never scanned automatically and uses
-  the normal client history window instead of the automatic-source 180-day cap.
+  the normal client history window instead of the automatic-source 365-day cap.
   Copilot OTel remains empty until the user enables its file exporter; accepted
   spans are labeled `Copilot CLI` or `Copilot Chat` according to their source.
 

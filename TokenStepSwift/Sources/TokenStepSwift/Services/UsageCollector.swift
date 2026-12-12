@@ -9,7 +9,7 @@ struct UsageCollectionFileState: Codable, Equatable {
 }
 
 struct UsageCollectionState: Codable, Equatable {
-    var schemaVersion = 6
+    var schemaVersion = 7
     var historyDays: Int
     var includesExperimentalAgentSources: Bool
     var windowDay: String
@@ -197,7 +197,7 @@ enum CollectorPerformanceLogger {
 }
 
 enum UsageCollector {
-    static let codexAccountingRevision = 13
+    static let codexAccountingRevision = 14
 
     private static let timezone = TimeZone(identifier: "Asia/Shanghai") ?? .current
     private static let maxRelevantLineBytes = 1_048_576
@@ -363,7 +363,7 @@ enum UsageCollector {
         saveCache(cache)
 
         let extra = additionalUsage(homeURL: includeExperimentalAgentSources ? FileManager.default.homeDirectoryForCurrentUser : nil,
-                                    cutoff: sourceCutoff, proxy: ccSwitch.records)
+                                    cutoff: sourceCutoff, proxy: ccSwitch.records, performanceRecorder: performanceRecorder)
         let nativeRecords = codex.records + claude.records
         let deduped = deduplicateCrossSource(
             nativeRecords: nativeRecords,
@@ -821,7 +821,8 @@ enum UsageCollector {
                 ?? CollectorResult(records: [], source: SourceInfo(status: "missing", files: 0, records: 0))
             : CollectorResult(records: [], source: SourceInfo(status: "disabled", files: nil, records: 0))
         let cursor = includeExperimentalAgentSources
-            ? collectCursorUsage(importURL: cursorUsageImportURL)
+            ? cursorUsageImportURL.map { collectCursorUsage(importURL: $0) }
+                ?? CollectorResult(records: [], source: SourceInfo(status: "missing", files: 0, records: 0))
             : CollectorResult(records: [], source: SourceInfo(status: "disabled", files: nil, records: 0))
         let cline = includeExperimentalAgentSources
             ? collectClineUsage(rootURLs: clineRootURLs ?? [], modifiedSince: nil)
@@ -1135,6 +1136,11 @@ enum UsageCollector {
             stagedPaths.insert(childPath)
         }
 
+        // Old caches could retain a fork baseline after its home was
+        // disabled. Re-evaluate just the forks, once, in this transaction.
+        for childPath in try store.forksNeedingBaselineRefresh() {
+            try stageChild(at: childPath)
+        }
         for parentID in fullyAffectedParentIDs {
             for childPath in try store.childPaths(parentSessionID: parentID) {
                 try stageChild(at: childPath)
@@ -1150,17 +1156,18 @@ enum UsageCollector {
             }
         }
 
+        var liveAnchors = [String: [CodexAnchor]]()
         for stagedPath in try store.stagedScanPaths() {
             guard let item = try store.stagedScan(path: stagedPath) else {
                 throw CodexIncrementalStoreError.sqlite("missing staged scan for \(stagedPath)")
             }
             let parentAnchors: [CodexAnchor]?
             if let parentID = item.scan.parentSessionID {
-                if let pendingParent = try store.stagedAnchors(sessionID: parentID) {
-                    parentAnchors = pendingParent
-                } else {
-                    parentAnchors = try store.anchors(sessionID: parentID)
+                if liveAnchors[parentID] == nil {
+                    liveAnchors[parentID] = try store.activeAnchors(
+                        sessionID: parentID, currentPaths: currentPaths, stagedPaths: stagedPaths)
                 }
+                parentAnchors = liveAnchors[parentID]
             } else {
                 parentAnchors = nil
             }
@@ -1238,8 +1245,12 @@ enum UsageCollector {
         var summaries = [CodexSummaryKey: CodexSummaryAccumulator]()
         var diagnostics = CodexCollectionDiagnostics()
         var sourceRecordCount = 0
-        diagnostics.unresolvedHistory = inventory.incomplete
-        try store.forEachContribution(detailed: requiresDetailedRecords) { contribution in
+        var incomplete = inventory.incomplete
+        let excluded = try mirrorExclusions(history: inventory.history, currentPaths: currentPaths, incomplete: &incomplete) {
+            try store.session(path: $0)?.anchors
+        }
+        diagnostics.unresolvedHistory = incomplete
+        try store.forEachContribution(detailed: requiresDetailedRecords, excluding: excluded) { contribution in
             sourceRecordCount += contribution.recordCount
             diagnostics.add(contribution.diagnostics)
             for record in contribution.records {
@@ -1364,12 +1375,19 @@ enum UsageCollector {
             }
         }
 
+        let excluded = mirrorExclusions(history: inventory.history, currentPaths: Set(scans.map(\.sourcePath)),
+                                        incomplete: &incomplete) { path in
+            scans.first(where: { $0.sourcePath == path }).map { codexAnchors(for: $0) }
+        }
+        if !excluded.isEmpty { scans.removeAll { excluded.contains($0.sourcePath) } }
         let historyPaths = inventory.history
-        let scansBySessionID = Dictionary(
-            scans.map { ($0.canonicalSessionID, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let anchorsBySessionID = scansBySessionID.mapValues(codexAnchors)
+        var anchorsBySessionID = [String: [CodexAnchor]]()
+        for scan in scans {
+            anchorsBySessionID[scan.canonicalSessionID, default: []].append(contentsOf: codexAnchors(for: scan))
+        }
+        for id in anchorsBySessionID.keys {
+            anchorsBySessionID[id]?.sort { $0.timestamp < $1.timestamp }
+        }
         var records: [UsageRecord] = []
         var diagnostics = CodexCollectionDiagnostics()
         diagnostics.unresolvedHistory = incomplete
@@ -1950,7 +1968,23 @@ enum UsageCollector {
             (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
         }.map { $0.resolvingSymlinksInPath() })
         matches = Set(matches.filter { $0.pathExtension != "zst" || !matches.contains($0.deletingPathExtension()) })
-        return matches.count == 1 ? matches.first : nil
+        guard matches.count > 1 else { return matches.first }
+        // Only collapse byte-identical mirrors of the same rollout. Conflicting
+        // or changing copies must continue to quarantine the affected history.
+        let sorted = matches.sorted { $0.path < $1.path }
+        let first = sorted[0]
+        guard let before = fileMetadata(for: first),
+              let digest = fullContentFingerprint(for: first, size: before.size) else { return nil }
+        for path in sorted.dropFirst() {
+            guard path.pathExtension == first.pathExtension,
+                  let info = fileMetadata(for: path), before.size == info.size,
+                  fullContentFingerprint(for: path, size: info.size) == digest,
+                  let after = fileMetadata(for: URL(fileURLWithPath: path.path)),
+                  metadata(info, matches: after) else { return nil }
+        }
+        guard let after = fileMetadata(for: URL(fileURLWithPath: first.path)),
+              metadata(before, matches: after) else { return nil }
+        return first
     }
 
     private static func codexHeader(_ path: URL) -> [String: Any]? {
@@ -1985,6 +2019,39 @@ enum UsageCollector {
             .filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true }
     }
 
+    // Deltas from two samples of the same cumulative stream are not
+    // additive. Prefer the copy containing all of the other observations.
+    // A divergent stream is not safe to upload as an exact correction.
+    private static func mirrorExclusions(
+        history: [String: [URL]], currentPaths: Set<String>, incomplete: inout Bool,
+        anchors: (String) throws -> [CodexAnchor]?
+    ) rethrows -> Set<String> {
+        func contains(_ rich: [CodexAnchor], _ sparse: [CodexAnchor]) -> Bool {
+            var index = 0
+            for point in rich where index < sparse.count {
+                if point == sparse[index] { index += 1 }
+            }
+            return index == sparse.count
+        }
+        var excluded = Set<String>()
+        for copies in history.values where copies.count > 1 {
+            let paths = Set(copies.map { $0.resolvingSymlinksInPath().path }).intersection(currentPaths)
+            guard paths.count > 1 else { continue }
+            var copiesWithUsage = [(String, [CodexAnchor])]()
+            for path in paths.sorted() {
+                if let values = try anchors(path), !values.isEmpty { copiesWithUsage.append((path, values)) }
+            }
+            guard copiesWithUsage.count > 1, let best = copiesWithUsage.max(by: {
+                ($0.1.last!.usage.totalTokens, $0.1.count) < ($1.1.last!.usage.totalTokens, $1.1.count)
+            }) else { continue }
+            for (path, values) in copiesWithUsage where path != best.0 {
+                if !contains(best.1, values) { incomplete = true }
+                excluded.insert(path)
+            }
+        }
+        return excluded
+    }
+
     private static func codexSourceInventory(roots: [URL], cutoff: Date?) -> (paths: [URL], history: [String: [URL]], incomplete: Bool) {
         var history = [String: [URL]]()
         var initial: [URL] = []
@@ -2013,6 +2080,7 @@ enum UsageCollector {
             guard depth < 32, let ancestor = codexAncestor(position.rolloutID, paths: history) else {
                 incomplete = true; continue
             }
+            history[position.rolloutID] = [ancestor]
             pending.append((ancestor, depth + 1))
             ancestry[canonical] = ancestor
         }
@@ -2616,15 +2684,18 @@ enum UsageCollector {
                 support.appendingPathComponent(app).appendingPathComponent($0, isDirectory: true)
             }
         }
-        func children(_ directory: URL, limit: Int) -> [URL] {
+        func children(_ directory: URL, limit: Int, prefix: String = "") -> [URL] {
             guard local(directory), let entries = try? fm.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
-            return Array(entries.sorted { $0.path < $1.path }.prefix(limit))
+            return Array(entries.filter {
+                $0.lastPathComponent.hasPrefix(prefix) &&
+                    (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && local($0)
+            }.sorted { $0.path < $1.path }.prefix(limit))
         }
         var remaining = 512
         accounts: for account in desktops.flatMap({ children($0, limit: 32) }) {
             for org in children(account, limit: 32) {
-                for session in children(org, limit: 1024) where session.lastPathComponent.hasPrefix("local_") {
+                for session in children(org, limit: remaining, prefix: "local_") {
                     guard remaining > 0 else { break accounts }
                     remaining -= 1
                     let projects = session.appendingPathComponent(".claude/projects", isDirectory: true)
@@ -2655,19 +2726,20 @@ enum UsageCollector {
         let paths = Set(rootURLs.flatMap { jsonlFiles(under: $0, modifiedSince: cutoffDate) })
         // Forks and restored transcripts can repeat one response across files
         // within a single home. Adding an empty desktop profile must not change totals.
-        let mergeFiles = paths.count > 1
         var records: [UsageRecord] = []
 
         for path in paths.sorted(by: { $0.path < $1.path }) {
             livePaths.insert(path.path)
             if let cached = cachedRecords(for: path, tool: "Claude Code", cache: cache),
-               !mergeFiles || cached.allSatisfy({ $0.claudeCompleted != nil }) {
+               cached.allSatisfy({ $0.claudeCompleted != nil }) {
                 records.append(contentsOf: cached)
                 continue
             }
 
             var fileRecords: [UsageRecord] = []
-            var responses = [String: ClaudeUsageCandidate]()
+            // Retain bridges between stream IDs even if the final copy
+            // changes UUID. Cache these copies, then dedupe across all files.
+            var responses = [ClaudeCopyKey: ClaudeUsageCandidate]()
             guard FileManager.default.isReadableFile(atPath: path.path) else { continue }
 
             var lineNumber = 0
@@ -2704,11 +2776,12 @@ enum UsageCollector {
                         sessionID: identity.sessionID,
                         sourcePath: path.path
                     )
-                    if let existing = responses[identity.deduplicationKey],
+                    let key = ClaudeCopyKey(primary: identity.deduplicationKey, request: identity.requestID, uuid: candidate.uuid)
+                    if let existing = responses[key],
                        !candidate.isPreferred(over: existing) {
                         return
                     }
-                    responses[identity.deduplicationKey] = candidate
+                    responses[key] = candidate
                 }
             }
             fileRecords = responses.values.map(\.record)
@@ -2716,14 +2789,37 @@ enum UsageCollector {
             updateCache(path: path, tool: "Claude Code", records: fileRecords, cache: &cache)
         }
 
-        if mergeFiles {
-            // Cached and freshly parsed copies of the same response may coexist.
+        if records.count > 1 {
+            // A stream may acquire its response ID only on the last line.
+            // Only bridge weaker identifiers with a single observed target.
+            var aliases = [String: String]()
+            func link(_ key: String, _ target: String) {
+                if let previous = aliases[key], previous != target { aliases[key] = "" }
+                else { aliases[key] = target }
+            }
+            func resolve(_ key: String?) -> String? {
+                guard let key, let target = aliases[key], !target.isEmpty else { return nil }
+                return target
+            }
+            if records.contains(where: { $0.responseID == nil }) {
+                for record in records {
+                    if let response = record.responseID {
+                        if let request = record.requestID { link("request:" + request, "response:" + response) }
+                        if let uuid = record.claudeUUID { link("uuid:" + uuid, "response:" + response) }
+                    }
+                    if let uuid = record.claudeUUID, let request = record.requestID {
+                        link("uuid-request:" + uuid, "request:" + request)
+                    }
+                }
+            }
             var indices: [String: Int] = [:]
             var unique: [UsageRecord] = []
             for record in records {
+                let uuidKey = record.claudeUUID.map { "uuid:" + $0 }
+                let requestKey = record.requestID.map { "request:" + $0 }
+                    ?? resolve(record.claudeUUID.map { "uuid-request:" + $0 })
                 let key = record.responseID.map { "response:" + $0 }
-                    ?? record.requestID.map { "request:" + $0 }
-                    ?? record.claudeUUID.map { "uuid:" + $0 }
+                    ?? resolve(uuidKey) ?? resolve(requestKey) ?? requestKey ?? uuidKey
                 if let key, let index = indices[key] {
                     let previous = unique[index]
                     let finished = record.claudeCompleted == true
@@ -3362,6 +3458,11 @@ enum UsageCollector {
                    type != "assistant_message" {
                     return
                 }
+                let kind = type?.lowercased() ?? ""
+                if (kind.contains("session") && kind.contains("summary")) ||
+                    ["cumulative", "isCumulative", "is_cumulative"].contains(where: { object[$0] as? Bool == true }) {
+                    return
+                }
                 guard let temporal = usageTemporalInfo(from: object),
                       let usage = workBuddyUsage(
                         from: object,
@@ -3717,18 +3818,21 @@ enum UsageCollector {
         return files
     }
 
-    private static func additionalUsage(homeURL: URL?, cutoff: Date?, proxy: [UsageRecord]) -> [String: CollectorResult] {
+    private static func additionalUsage(homeURL: URL?, cutoff: Date?, proxy: [UsageRecord],
+                                        performanceRecorder: CollectorPerformanceRecorder? = nil) -> [String: CollectorResult] {
         guard let homeURL else { return [:] }
         let files = additionalFiles(homeURL: homeURL, cutoff: cutoff)
         var results: [String: CollectorResult] = [:]
         for (name, urls) in files {
-            if taskExtensions[name] != nil {
-                results[name] = collectClineUsage(tool: name, rootURLs: urls, modifiedSince: cutoff)
-            } else if name == "Gemini CLI" {
-                results[name] = collectGeminiCLI(files: urls, proxy: proxy)
-            } else {
-                results[name] = collectLedger(tool: name, files: urls)
+            func collect() -> CollectorResult {
+                if taskExtensions[name] != nil {
+                    return collectClineUsage(tool: name, rootURLs: urls, modifiedSince: cutoff)
+                } else if name == "Gemini CLI" {
+                    return collectGeminiCLI(files: urls, proxy: proxy)
+                }
+                return collectLedger(tool: name, files: urls)
             }
+            results[name] = performanceRecorder?.measure(source: name, operation: collect) ?? collect()
         }
         return results
     }
@@ -3838,7 +3942,7 @@ enum UsageCollector {
             return nil
         }
         let columns = Set(info.compactMap { $0["name"] as? String })
-        let id = columns.contains("msg_id") ? "coalesce(nullif(msg_id,''),id)" : "id"
+        let id = columns.contains("msg_id") ? "CASE WHEN nullif(msg_id,'') IS NOT NULL THEN 'msg:' || msg_id ELSE 'row:' || id END" : "id"
         let model = columns.contains("model") ? "model" : "NULL"
         let reasoning = columns.contains("reasoning_tokens") ? "reasoning_tokens" : "0"
         let total = columns.contains("raw") ? "CASE WHEN json_valid(raw) THEN json_extract(raw,'$.totalTokens') END" : "NULL"
@@ -4748,14 +4852,21 @@ enum UsageCollector {
         guard object["source"] as? String == "MODEL", object["status"] as? String == "DONE",
               let step = strictUsageInteger(object["step_index"]),
               let model = object["model"] as? String, modelKey(model) != "unknown",
-              let created = object["created_at"] as? String, let date = parseISO(created),
-              let input = strictUsageInteger(object["input_tokens"]),
-              let output = strictUsageInteger(object["output_tokens"]),
-              let read = strictUsageInteger(object["cache_read_tokens"]),
-              let write = strictUsageInteger(object["cache_write_tokens"] ?? 0),
-              [input, output, read, write].allSatisfy({ $0 <= 9_000_000_000_000_000 }) else { return nil }
-        let usage = canonicalUsageCounts(rawInputTokens: input, outputTokens: output,
-            cacheCreationInputTokens: write, cacheReadInputTokens: read, inputIncludesCachedTokens: false)
+              let created = object["created_at"] as? String, let date = parseISO(created) else { return nil }
+        let usage: TokenUsageCounts
+        if ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"].contains(where: { object[$0] != nil }) {
+            guard let input = exactCounter(object["input_tokens"]),
+                  let output = exactCounter(object["output_tokens"]),
+                  let read = exactCounter(object["cache_read_tokens"]),
+                  let write = exactCounter(object["cache_write_tokens"] ?? 0) else { return nil }
+            usage = canonicalUsageCounts(rawInputTokens: input, outputTokens: output,
+                cacheCreationInputTokens: write, cacheReadInputTokens: read, inputIncludesCachedTokens: false)
+        } else {
+            guard let raw = firstNestedDictionary(in: object, keys: ["usage", "usageMetadata"]),
+                  let counts = portableUsage(from: raw, inputIncludesCachedTokens: true),
+                  counts.cacheCoverageComplete else { return nil }
+            usage = counts
+        }
         guard usage.totalTokens > 0, usage.totalTokens <= 9_000_000_000_000_000,
               object["total_tokens"] == nil || strictUsageInteger(object["total_tokens"]) == usage.totalTokens
         else { return nil }
@@ -4814,6 +4925,7 @@ enum UsageCollector {
                         inputIncludesCachedTokens: inputIncludesCachedTokens
                       ),
                       usage.totalTokens > 0,
+                      source != .antigravity || usage.cacheCoverageComplete,
                       let temporal = usageTemporalInfo(from: object)
                 else { return }
 
@@ -4822,9 +4934,14 @@ enum UsageCollector {
                     object["requestId"], object["request_id"], object["id"], object["uuid"],
                     result?["id"]
                 ])
+                let logs = file.deletingLastPathComponent()
+                let generated = logs.deletingLastPathComponent()
+                let parentID = source == .antigravity && logs.lastPathComponent == "logs"
+                    && generated.lastPathComponent == ".system_generated"
+                    ? generated.deletingLastPathComponent().lastPathComponent : nil
                 let sessionID = firstNonEmptyString([
                     object["sessionId"], object["session_id"], result?["sessionId"]
-                ]) ?? file.deletingPathExtension().lastPathComponent
+                ]) ?? parentID ?? file.deletingPathExtension().lastPathComponent
                 let identity = requestID.map { "\(sessionID)|\($0)" }
                     ?? "\(file.path):\(lineNumber)"
                 guard seen.insert(identity).inserted else { return }
@@ -7584,6 +7701,23 @@ private final class CodexIncrementalStore {
         return result
     }
 
+    func forksNeedingBaselineRefresh() throws -> [String] {
+        guard stagingTransactionActive else {
+            throw CodexIncrementalStoreError.sqlite("staging transaction is not active")
+        }
+        try execute("INSERT OR IGNORE INTO cache_meta(key, value) VALUES ('live_fork_baselines', '1')")
+        guard sqlite3_changes(database) > 0 else { return [] }
+        let statement = try prepare("SELECT path FROM codex_sessions WHERE parent_session_id IS NOT NULL")
+        defer { sqlite3_finalize(statement) }
+        var paths: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = columnText(statement, index: 0) else { throw currentError() }
+            paths.append(path)
+        }
+        try checkFinalStep(statement)
+        return paths
+    }
+
     func childPaths(parentSessionID: String) throws -> [String] {
         let statement = try prepare(
             "SELECT path FROM codex_sessions WHERE parent_session_id = ? ORDER BY path"
@@ -7625,20 +7759,24 @@ private final class CodexIncrementalStore {
         return result
     }
 
-    func anchors(sessionID: String) throws -> [CodexAnchor]? {
-        let statement = try prepare(
-            "SELECT anchors FROM codex_sessions WHERE session_id = ? ORDER BY path LIMIT 1"
-        )
-        defer { sqlite3_finalize(statement) }
-        bind(sessionID, to: statement, index: 1)
-        let status = sqlite3_step(statement)
-        if status == SQLITE_DONE { return nil }
-        guard status == SQLITE_ROW,
-              let data = columnData(statement, index: 0)
-        else {
-            throw currentError()
+    // Before commit the old rows are still present. A disabled home or the
+    // previous contents of a rewritten rollout must never seed a child.
+    func activeAnchors(sessionID: String, currentPaths: Set<String>, stagedPaths: Set<String>) throws -> [CodexAnchor] {
+        var byPath = [String: [CodexAnchor]]()
+        for table in ["codex_staged_scans", "codex_staged_sessions", "codex_sessions"] {
+            let statement = try prepare("SELECT path, anchors FROM \(table) WHERE session_id = ? ORDER BY path")
+            defer { sqlite3_finalize(statement) }
+            bind(sessionID, to: statement, index: 1)
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let path = columnText(statement, index: 0),
+                      let data = columnData(statement, index: 1) else { throw currentError() }
+                guard currentPaths.contains(path), byPath[path] == nil,
+                      table != "codex_sessions" || !stagedPaths.contains(path) else { continue }
+                byPath[path] = try decode([CodexAnchor].self, from: data, context: "active anchors")
+            }
+            try checkFinalStep(statement)
         }
-        return try decode([CodexAnchor].self, from: data, context: "anchors")
+        return byPath.keys.sorted().flatMap { byPath[$0] ?? [] }.sorted { $0.timestamp < $1.timestamp }
     }
 
     func session(path: String) throws -> CodexCachedSession? {
@@ -7793,23 +7931,6 @@ private final class CodexIncrementalStore {
         )
     }
 
-    func stagedAnchors(sessionID: String) throws -> [CodexAnchor]? {
-        for table in ["codex_staged_scans", "codex_staged_sessions"] {
-            let statement = try prepare(
-                "SELECT anchors FROM \(table) WHERE session_id = ? ORDER BY path LIMIT 1"
-            )
-            defer { sqlite3_finalize(statement) }
-            bind(sessionID, to: statement, index: 1)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { continue }
-            guard status == SQLITE_ROW,
-                  let data = columnData(statement, index: 0)
-            else { throw currentError() }
-            return try decode([CodexAnchor].self, from: data, context: "staged anchors")
-        }
-        return nil
-    }
-
     func stage(session: CodexCachedSession) throws {
         guard stagingTransactionActive else {
             throw CodexIncrementalStoreError.sqlite("staging transaction is not active")
@@ -7938,12 +8059,12 @@ private final class CodexIncrementalStore {
     }
 
     func forEachContribution(
-        detailed: Bool,
+        detailed: Bool, excluding excluded: Set<String>,
         _ body: (CodexCachedContribution) throws -> Void
     ) throws {
         let statement = try prepare(
             detailed
-                ? "SELECT records, diagnostics, record_count FROM codex_sessions ORDER BY path"
+                ? "SELECT records, diagnostics, record_count, path FROM codex_sessions ORDER BY path"
                 : """
                   SELECT CASE
                       WHEN session_id IN (
@@ -7953,13 +8074,14 @@ private final class CodexIncrementalStore {
                       ELSE COALESCE(summary_records, records)
                     END,
                     diagnostics,
-                    record_count
+                    record_count, path
                   FROM codex_sessions
                   ORDER BY path
                   """
         )
         defer { sqlite3_finalize(statement) }
         while sqlite3_step(statement) == SQLITE_ROW {
+            if !excluded.isEmpty, let path = columnText(statement, index: 3), excluded.contains(path) { continue }
             guard let recordsData = columnData(statement, index: 0),
                   let diagnosticsData = columnData(statement, index: 1)
             else { throw currentError() }
@@ -8092,6 +8214,9 @@ private final class CodexIncrementalStore {
                 diagnostics BLOB NOT NULL
             )
             """
+        )
+        try execute(
+            "CREATE INDEX IF NOT EXISTS codex_staged_sessions_session_id ON codex_staged_sessions(session_id)"
         )
         try execute("PRAGMA user_version = \(Self.schemaVersion)")
     }
@@ -8435,6 +8560,12 @@ private struct CrossSourceDedupeResult {
     var dedupedProxyRecords: Int
     var possibleOverlapRecords: Int
     var skippedProxyRecords: Int
+}
+
+private struct ClaudeCopyKey: Hashable {
+    let primary: String
+    let request: String?
+    let uuid: String?
 }
 
 private struct ClaudeIdentity {
