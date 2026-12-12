@@ -803,7 +803,7 @@ enum TeamSyncProtocolError: LocalizedError, Equatable {
         case .credentialsUnavailable:
             return L("无法从钥匙串读取设备凭证，请重新连接。")
         case .credentialStoreTemporarilyUnavailable:
-            return L("钥匙串暂时不可用，尚未发送数据，稍后会自动重试。")
+            return L("钥匙串暂时不可用，请检查系统授权提示。用量已保存在本机，稍后会自动重试。")
         case .secureCredentialStorageUnavailable:
             return L("当前构建未启用安全凭据存储，社群榜同步保持关闭。")
         case .stateUnavailable:

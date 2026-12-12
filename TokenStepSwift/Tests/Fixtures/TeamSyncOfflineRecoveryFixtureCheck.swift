@@ -42,8 +42,10 @@ private actor OfflineThenRecoveryHTTPClient: TeamSyncHTTPClient {
 private final class FixtureCredentialStore: TeamSyncCredentialStoring {
     var isAvailable: Bool { true }
     private var values: [String: String]
+    private let unavailable: Bool
 
-    init(values: [String: String]) {
+    init(values: [String: String], unavailable: Bool = false) {
+        self.unavailable = unavailable
         self.values = values
     }
 
@@ -52,7 +54,8 @@ private final class FixtureCredentialStore: TeamSyncCredentialStoring {
     }
 
     func loadDeviceSecret(deviceID: String) throws -> String? {
-        values[deviceID]
+        if unavailable { throw TeamSyncProtocolError.credentialStoreTemporarilyUnavailable }
+        return values[deviceID]
     }
 
     func deleteDeviceSecret(deviceID: String) throws {
@@ -114,6 +117,34 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
             )
         )
         let http = OfflineThenRecoveryHTTPClient()
+        let original = try unwrap(stateStore.load(), "Missing enrolled state")
+        let delayed = TeamSyncService(
+            httpClient: http,
+            credentialStore: FixtureCredentialStore(values: [:], unavailable: true),
+            stateStore: stateStore,
+            machineFingerprint: { String(repeating: "a", count: 64) }
+        )
+        do {
+            _ = try await delayed.enroll(serverURL: original.serverURL, enrollmentToken: "fixture-only")
+            throw FixtureFailure.failed("blocked storage consumed an enrollment code")
+        } catch let error as TeamSyncProtocolError {
+            try expect(error == .credentialStoreTemporarilyUnavailable, "blocked re-enrollment was not retryable")
+        }
+        let enrollmentAttempts = await http.requestCount
+        try expect(enrollmentAttempts == 0, "a one-time code left the process before storage was ready")
+        do {
+            _ = try await delayed.synchronize(snapshot: snapshot, serverURL: original.serverURL)
+            throw FixtureFailure.failed("blocked credential read unexpectedly succeeded")
+        } catch let error as TeamSyncProtocolError {
+            try expect(error == .credentialStoreTemporarilyUnavailable, "read timeout was not retryable")
+        }
+        let blocked = try unwrap(stateStore.load(), "Missing state after blocked read")
+        let attempts = await http.requestCount
+        try expect(attempts == 0 && blocked.nextAttemptAt != nil && !blocked.automaticRetryStopped,
+                   "credential wait made a network request or lost automatic retry")
+        try expect(blocked.deviceID == original.deviceID && blocked.lastSyncAt == nil && blocked.syncedBucketHashes.isEmpty,
+                   "blocked read changed enrollment or acknowledged usage")
+        try stateStore.save(original)
         let service = TeamSyncService(
             httpClient: http,
             credentialStore: FixtureCredentialStore(

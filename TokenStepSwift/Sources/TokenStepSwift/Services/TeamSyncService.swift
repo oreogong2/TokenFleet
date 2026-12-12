@@ -60,6 +60,7 @@ actor TeamSyncService {
     private let machineFingerprint: @Sendable () throws -> String
     private let requestClock: @Sendable () -> Date
     private var operationEpoch: UInt64 = 0
+    private var enrollmentInProgress = false
     private var activeOperationID: UUID?
 
     init(
@@ -128,6 +129,8 @@ actor TeamSyncService {
         defer { finishOperation(operation) }
         let normalizedServerURL = try TeamSyncProtocol.normalizedServerURL(rawServerURL).absoluteString
         let previousState = try machineState()
+        enrollmentInProgress = true
+        defer { enrollmentInProgress = false }
         let devicePublicID = previousState.flatMap {
             TeamSyncCredentialValidation.canonicalDevicePublicID($0.devicePublicID)
         } ?? UUID().uuidString.lowercased()
@@ -138,6 +141,26 @@ actor TeamSyncService {
             appVersion: appVersion,
             machineFingerprint: try currentMachineFingerprint()
         )
+        // Enrollment consumes a one-time code and can rotate the server
+        // secret. Check storage and prepare rollback before sending the code.
+        try credentialStore.checkEnrollmentStorage()
+        var previousBinding: (serverURL: String, deviceID: String, secret: String)?
+        if let previousState, let previousDeviceID = previousState.deviceID,
+           TeamSyncCredentialValidation.canonicalServerOrigin(previousState.serverURL) != nil {
+            do {
+                if let secret = try credentialStore.loadDeviceSecret(
+                    serverURL: previousState.serverURL, deviceID: previousDeviceID
+                ) {
+                    previousBinding = (previousState.serverURL, previousDeviceID, secret)
+                }
+            } catch TeamSyncProtocolError.credentialsUnavailable {
+                // A missing or invalid previous binding is a valid reason to reconnect.
+            } catch let error as TeamSyncProtocolError {
+                throw error
+            } catch {
+                throw TeamSyncProtocolError.credentialStoreTemporarilyUnavailable
+            }
+        }
         let response: TeamSyncHTTPResponse
         do {
             response = try await httpClient.send(request)
@@ -159,17 +182,6 @@ actor TeamSyncService {
               enrollment.signingKeyDerivation == TeamSyncProtocolConfiguration.signingKeyDerivation
         else {
             throw TeamSyncProtocolError.invalidEnrollmentResponse
-        }
-
-        var previousBinding: (serverURL: String, deviceID: String, secret: String)?
-        if let previousState,
-           let previousDeviceID = previousState.deviceID,
-           TeamSyncCredentialValidation.canonicalServerOrigin(previousState.serverURL) != nil,
-           let previousSecret = try? credentialStore.loadDeviceSecret(
-               serverURL: previousState.serverURL,
-               deviceID: previousDeviceID
-           ) {
-            previousBinding = (previousState.serverURL, previousDeviceID, previousSecret)
         }
 
         do {
@@ -237,6 +249,7 @@ actor TeamSyncService {
         guard state.serverURL == normalizedServerURL else {
             throw TeamSyncProtocolError.reconnectRequired
         }
+        guard !enrollmentInProgress else { throw TeamSyncProtocolError.operationInProgress }
         let deviceSecret: String
         do {
             guard let storedSecret = try credentialStore.loadDeviceSecret(
@@ -306,6 +319,7 @@ actor TeamSyncService {
         guard state.serverURL == normalizedServerURL else {
             throw TeamSyncProtocolError.reconnectRequired
         }
+        guard !enrollmentInProgress else { throw TeamSyncProtocolError.operationInProgress }
         let deviceSecret: String
         do {
             guard let storedSecret = try credentialStore.loadDeviceSecret(
@@ -405,6 +419,7 @@ actor TeamSyncService {
         guard state.serverURL == normalizedServerURL else {
             throw TeamSyncProtocolError.reconnectRequired
         }
+        guard !enrollmentInProgress else { throw TeamSyncProtocolError.operationInProgress }
         let deviceSecret: String
         do {
             guard let storedSecret = try credentialStore.loadDeviceSecret(

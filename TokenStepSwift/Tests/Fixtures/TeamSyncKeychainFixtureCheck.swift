@@ -58,6 +58,24 @@ private struct TeamSyncKeychainFixtureCheck {
             TeamSyncCredentialStorageAvailability.isAvailable,
             "production Keychain availability gate is disabled"
         )
+        let gate = TeamSyncKeychainReadGate()
+        let release = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        let stalled = gate.read(timeout: .milliseconds(50)) {
+            started.signal()
+            _ = release.wait(timeout: .now() + .seconds(4))
+            return (errSecSuccess, Data([1]))
+        }
+        try require(started.wait(timeout: .now() + .seconds(2)) == .success, "fixture worker did not start")
+        try require(stalled.status == errSecInteractionNotAllowed && stalled.data == nil, "stuck read did not time out")
+        let overlap = gate.read(timeout: .milliseconds(50)) { (errSecSuccess, Data([2])) }
+        try require(overlap.status == errSecInteractionNotAllowed && overlap.data == nil, "duplicate system read")
+        release.signal()
+        let deadline = Date().addingTimeInterval(2)
+        while gate.isReading && Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+        let recovered = gate.read { (errSecSuccess, Data([3])) }
+        try require(recovered.status == errSecSuccess && recovered.data == Data([3]), "late value leaked across retries")
+
         let service = "com.example.TokenFleet.team-sync.file-login.v1"
         let account = "active-credential"
         let origin = "https://community.example.com"

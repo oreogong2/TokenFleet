@@ -103,7 +103,54 @@ private struct TeamSyncSourceBuildSignatureValidator {
     }
 }
 
-final class SystemTeamSyncKeychainOperator: TeamSyncKeychainOperating {
+// Legacy login Keychain reads can wait inside Security.framework despite the
+// noninteractive query flags. Bound the wait of the caller and keep only one
+// read in flight. A result arriving after timeout is never used by a retry.
+final class TeamSyncKeychainReadGate: @unchecked Sendable {
+    typealias ReadResult = (status: OSStatus, data: Data?)
+
+    private final class Attempt: @unchecked Sendable {
+        let finished = DispatchSemaphore(value: 0)
+        // Written once by the worker, read only after a successful wait.
+        var value: ReadResult = (errSecInteractionNotAllowed, nil)
+    }
+
+    private let lock = NSLock()
+    private var busy = false
+
+    var isReading: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return busy
+    }
+
+    func read(timeout: DispatchTimeInterval = .seconds(8),
+              operation: @escaping @Sendable () -> ReadResult) -> ReadResult {
+        lock.lock()
+        guard !busy else {
+            lock.unlock()
+            return (errSecInteractionNotAllowed, nil)
+        }
+        busy = true
+        lock.unlock()
+
+        let attempt = Attempt()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            attempt.value = operation()
+            lock.lock()
+            busy = false
+            lock.unlock()
+            attempt.finished.signal()
+        }
+        guard attempt.finished.wait(timeout: .now() + timeout) == .success else {
+            return (errSecInteractionNotAllowed, nil)
+        }
+        return attempt.value
+    }
+}
+
+final class SystemTeamSyncKeychainOperator: TeamSyncKeychainOperating, @unchecked Sendable {
+    private static let readGate = TeamSyncKeychainReadGate()
     private let keychain: SecKeychain?
     private let signatureIsEligible: Bool
 
@@ -119,7 +166,11 @@ final class SystemTeamSyncKeychainOperator: TeamSyncKeychainOperating {
     }
 
     var isUnlocked: Bool {
-        guard isSupported, let keychain else { return false }
+        guard isSupported, !Self.readGate.isReading, let keychain else { return false }
+        return Self.unlocked(keychain)
+    }
+
+    private static func unlocked(_ keychain: SecKeychain) -> Bool {
         var status: SecKeychainStatus = 0
         guard SecKeychainGetStatus(keychain, &status) == errSecSuccess else { return false }
         let required = SecKeychainStatus(
@@ -129,13 +180,15 @@ final class SystemTeamSyncKeychainOperator: TeamSyncKeychainOperating {
     }
 
     func copyData(service: String, account: String) -> (status: OSStatus, data: Data?) {
-        guard isSupported, let keychain else { return (errSecMissingEntitlement, nil) }
-        guard isUnlocked else { return (errSecInteractionNotAllowed, nil) }
-        var query = Self.matchQuery(service: service, account: account, keychain: keychain)
-        query[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return (status, result as? Data)
+        guard isSupported else { return (errSecMissingEntitlement, nil) }
+        return Self.readGate.read { [self] in
+            guard let keychain, Self.unlocked(keychain) else { return (errSecInteractionNotAllowed, nil) }
+            var query = Self.matchQuery(service: service, account: account, keychain: keychain)
+            query[kSecReturnData as String] = true
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            return (status, result as? Data)
+        }
     }
 
     func addData(_ data: Data, service: String, account: String) -> OSStatus {
@@ -358,6 +411,10 @@ struct TeamSyncKeychainCredentialStore: TeamSyncCredentialStoring {
             })
         let identifier = isSafe ? candidate : fallbackBundleIdentifier
         return "\(identifier).\(serviceSuffix)"
+    }
+
+    func checkEnrollmentStorage() throws {
+        try requireAvailable()
     }
 
     func saveDeviceSecret(_ secret: String, deviceID: String) throws {
