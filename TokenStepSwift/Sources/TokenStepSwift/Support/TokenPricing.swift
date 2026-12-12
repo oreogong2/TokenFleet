@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct TokenPricingUsage: Equatable {
+struct TokenPricingUsage: Hashable {
     var inputTokens: Int
     var outputTokens: Int
     var cacheReadTokens: Int
@@ -70,6 +70,8 @@ struct ServerTokenPriceCatalog: Decodable {
     let version: String
     let basis: String
     let prices: [Price]
+    // Only a byte-equivalent legacy projection can upgrade an equal revision.
+    private(set) var legacyProjectionVersion: String?
 
     static let maximumBytes = 2 * 1024 * 1024
 
@@ -84,7 +86,7 @@ struct ServerTokenPriceCatalog: Decodable {
         guard digest(canonical) == claimed else { throw TokenPriceCatalogError.invalidCatalog }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let result = try decoder.decode(Self.self, from: data)
+        var result = try decoder.decode(Self.self, from: data)
         guard result.schemaVersion == 1, result.normalizationVersion == 1 else {
             throw TokenPriceCatalogError.unsupportedSchema
         }
@@ -95,6 +97,16 @@ struct ServerTokenPriceCatalog: Decodable {
               Set(result.prices.map(\.id)).count == result.prices.count,
               result.prices.allSatisfy({ row in
                   guard let source = URLComponents(string: row.sourceUrl) else { return false }
+                  let google = source.host == "aistudio.google.com"
+                  if google {
+                      let base = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+                      let effort = #"^gemini-4-((carbon|neon|hydrogen)-(low|medium|high)|(neon|hydrogen)-xhigh)$"#
+                      guard source.path == "/docs/pricing" || source.path == "/docs/pricing/",
+                            row.cacheWritePerMillion == nil,
+                            (row.tool == "*" && base.contains(row.model))
+                                || (row.tool == "Antigravity" && row.model.range(of: effort, options: .regularExpression) != nil)
+                      else { return false }
+                  }
                   return UUID(uuidString: row.id) != nil && row.tool.count <= 128 && !row.tool.isEmpty
                       && row.model.range(of: "^[a-z0-9][a-z0-9._-]{0,127}$", options: .regularExpression) != nil
                       && Self.normalizeModel(row.model) == row.model
@@ -102,10 +114,21 @@ struct ServerTokenPriceCatalog: Decodable {
                       && validDay(row.effectiveFrom) && validDay(row.sourceCheckedAt)
                       && ["official_date", "ledger_first_seen", "historical_verified", "first_observed"].contains(row.effectiveBasis)
                       && (row.pricingNote?.count ?? 0) <= 256
-                      && source.scheme == "https" && officialHosts.contains(source.host ?? "")
+                      && source.scheme == "https" && (google || officialHosts.contains(source.host ?? ""))
                       && source.user == nil && source.password == nil && source.port == nil
                       && source.query == nil && source.fragment == nil
               }) else { throw TokenPriceCatalogError.invalidCatalog }
+        result.legacyProjectionVersion = nil
+        if let rows = object["prices"] as? [[String: Any]] {
+            let legacy = rows.filter { row in
+                (row["source_url"] as? String).flatMap { URLComponents(string: $0)?.host } != "aistudio.google.com"
+            }
+            if legacy.count != rows.count {
+                object["prices"] = legacy
+                result.legacyProjectionVersion = digest(try JSONSerialization.data(
+                    withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]))
+            }
+        }
         return result
     }
 
@@ -114,15 +137,17 @@ struct ServerTokenPriceCatalog: Decodable {
     }
 
     static func validDay(_ value: String) -> Bool {
-        guard value.range(of: "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$", options: .regularExpression) != nil else { return false }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-        guard let day = formatter.date(from: value) else { return false }
-        return formatter.string(from: day) == value
+        // The wire format is exactly 20YY-MM-DD. Avoid allocating two formatters
+        // per price and another per ledger row on every refresh.
+        let b = Array(value.utf8)
+        guard b.count == 10, b[0] == 50, b[1] == 48, b[4] == 45, b[7] == 45 else { return false }
+        func pair(_ index: Int) -> Int? {
+            guard (48...57).contains(b[index]), (48...57).contains(b[index + 1]) else { return nil }
+            return Int(b[index] - 48) * 10 + Int(b[index + 1] - 48)
+        }
+        guard let year = pair(2), let month = pair(5), (1...12).contains(month), let day = pair(8) else { return false }
+        let lengths = [31, year % 4 == 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        return (1...lengths[month - 1]).contains(day)
     }
 
     /// Mirrors normalization v1 on the server; the ledger's model/tool keys stay unchanged.
@@ -187,8 +212,19 @@ enum TokenPriceCatalogCache {
     struct Context {
         let origin: String
         let catalog: ServerTokenPriceCatalog
-        var pricingVersion: String {
-            "server-usd-v1:\(ServerTokenPriceCatalog.digest(Data(origin.utf8)).prefix(16)):\(catalog.revision):\(catalog.version)"
+        let pricingVersion: String
+        let legacyPricingVersion: String?
+
+        init(origin: String, catalog: ServerTokenPriceCatalog) {
+            self.origin = origin
+            self.catalog = catalog
+            let prefix = "server-usd-v1:\(ServerTokenPriceCatalog.digest(Data(origin.utf8)).prefix(16)):\(catalog.revision):"
+            pricingVersion = prefix + catalog.version
+            legacyPricingVersion = catalog.legacyProjectionVersion.map { prefix + $0 }
+        }
+
+        func estimate(tool: String, model: String, usage: TokenPricingUsage, date: String) -> TokenCostEstimate? {
+            catalog.estimate(tool: tool, model: model, usage: usage, date: date, pricingVersion: pricingVersion)
         }
     }
 
@@ -220,8 +256,8 @@ enum TokenPriceCatalogCache {
         if let old = load(at: file, origin: origin) {
             guard catalog.revision >= old.catalog.revision else { throw TokenPriceCatalogError.staleCatalog }
             if catalog.revision == old.catalog.revision {
-                guard catalog.version == old.catalog.version else { throw TokenPriceCatalogError.staleCatalog }
-                return false
+                if catalog.version == old.catalog.version { return false }
+                guard catalog.legacyProjectionVersion == old.catalog.version else { throw TokenPriceCatalogError.staleCatalog }
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -229,6 +265,43 @@ enum TokenPriceCatalogCache {
         try data.write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         return true
+    }
+}
+
+/// A snapshot owns its lookup table. A SwiftUI redraw must never reopen the
+/// catalog or reprice history. Key by components too, so a changed row cannot
+/// inherit an old estimate even when date, tool and model match.
+struct HistoryPricingIndex {
+    private struct Key: Hashable {
+        let date: String
+        let tool: String
+        let model: String
+        let usage: TokenPricingUsage
+
+        init(_ row: DailyAtomicUsage, date: String) {
+            self.date = date
+            tool = row.tool
+            model = row.model
+            usage = TokenPricingUsage(inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+                cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens,
+                totalTokens: row.totalTokens, breakdownComplete: row.breakdownComplete)
+        }
+    }
+
+    private var estimates = [Key: TokenCostEstimate]()
+
+    init(days: [DailyUsage] = [], pricing: TokenPriceCatalogCache.Context? = nil) {
+        guard let pricing else { return }
+        for day in days {
+            for row in day.atomicUsage ?? [] {
+                let key = Key(row, date: day.date)
+                estimates[key] = pricing.estimate(tool: key.tool, model: key.model, usage: key.usage, date: key.date)
+            }
+        }
+    }
+
+    func estimate(_ row: DailyAtomicUsage, date: String) -> TokenCostEstimate? {
+        estimates[Key(row, date: date)]
     }
 }
 
@@ -252,7 +325,10 @@ enum TokenPricingCatalog {
     }
 
     static func shouldReestimate(storedVersion: String?) -> Bool {
+        let pricing = context
+        let version = pricing?.pricingVersion ?? "server-usd-v1:unavailable"
         guard storedVersion != version else { return false }
+        if let storedVersion, storedVersion == pricing?.legacyPricingVersion { return true }
         guard let storedVersion, !storedVersion.isEmpty else { return true }
         if storedVersion.hasPrefix("public-usd-") || storedVersion == "server-usd-v1:unavailable" { return true }
         guard let old = revision(storedVersion), let current = revision(version) else { return false }
@@ -260,7 +336,10 @@ enum TokenPricingCatalog {
     }
 
     static func shouldPreserveSnapshot(storedVersion: String?) -> Bool {
-        guard let storedVersion, !storedVersion.isEmpty, storedVersion != version else { return false }
+        let pricing = context
+        let version = pricing?.pricingVersion ?? "server-usd-v1:unavailable"
+        guard let storedVersion, !storedVersion.isEmpty, storedVersion != version,
+              storedVersion != pricing?.legacyPricingVersion else { return false }
         if storedVersion.hasPrefix("public-usd-") || storedVersion == "server-usd-v1:unavailable" { return false }
         guard let old = revision(storedVersion), let current = revision(version) else { return true }
         return old.0 != current.0 || old.1 >= current.1
@@ -284,6 +363,7 @@ actor TokenPriceCatalogRefresh {
         if let last = lastAttempt[key], now.timeIntervalSince(last) < 15 * 60 { return false }
         lastAttempt[key] = now
         let endpoint = origin.appendingPathComponent("api/v1/public/price-catalog")
+            .appending(queryItems: [URLQueryItem(name: "include_gemini", value: "1")])
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 8
         if let cache = TokenPriceCatalogCache.load(at: file, origin: origin) {

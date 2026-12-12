@@ -260,8 +260,8 @@ enum DataService {
     }
 
     static func hasPendingPricingReestimationNotice(for snapshot: UsageSnapshot) -> Bool {
-        snapshot.totals.pricingVersion == TokenPricingCatalog.version
-            && FileManager.default.fileExists(atPath: AppPaths.pricingReestimationNoticeMarker.path)
+        FileManager.default.fileExists(atPath: AppPaths.pricingReestimationNoticeMarker.path)
+            && snapshot.totals.pricingVersion == TokenPricingCatalog.version
     }
 
     private static func loadCollectionCheckpoint() -> CollectionCheckpoint? {

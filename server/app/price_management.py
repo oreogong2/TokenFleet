@@ -46,6 +46,7 @@ OFFICIAL_PAGES = {
     'platform.minimax.io': ('/docs/guides/pricing-paygo',),
     'platform.kimi.ai': ('/docs/pricing/chat',),
     'docs.x.ai': ('/developers/pricing',),
+    'aistudio.google.com': ('/docs/pricing',),
     'cursor.com': ('/docs/models/cursor-composer-2-5',),
     'prod.cursor.com': ('/docs/models/cursor-composer-2-5',),
 }
@@ -61,7 +62,7 @@ LEGACY_CLIENT_SOURCE_HOSTS = frozenset({
 
 
 class OfficialPriceImport(PriceCreate):
-    tool: Literal['*', 'Cursor'] = '*'
+    tool: Literal['*', 'Cursor', 'Antigravity'] = '*'
     currency: Literal['USD'] = 'USD'
     public_estimate: Literal[True] = True
     # Explicit null means the official page/available bucket does not determine
@@ -105,6 +106,7 @@ class OfficialPriceImport(PriceCreate):
             'docs.z.ai': ('glm-',), 'api-docs.deepseek.com': ('deepseek-',),
             'platform.minimax.io': ('minimax-',), 'platform.kimi.ai': ('kimi-',),
             'docs.x.ai': ('grok-',),
+            'aistudio.google.com': ('gemini-',),
             'cursor.com': ('composer-',), 'prod.cursor.com': ('composer-',),
         }.get(host, ())
         if not canonical.startswith(families) or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,127}', canonical):
@@ -114,6 +116,14 @@ class OfficialPriceImport(PriceCreate):
             # may resolve to Fast, so never price other tools from this page.
             if self.tool != 'Cursor' or canonical not in ('composer-2.5', 'composer-2.5-fast'):
                 raise ValueError('Cursor prices require the Cursor tool and an exact billed Composer 2.5 variant')
+        elif host == 'aistudio.google.com':
+            # Thinking suffixes are official Antigravity selectors, not provider-wide aliases.
+            base = re.fullmatch(r'gemini-4-(carbon|neon|hydrogen)', self.model)
+            effort = re.fullmatch(r'gemini-4-((carbon|neon|hydrogen)-(low|medium|high)|(neon|hydrogen)-xhigh)', self.model)
+            if not ((base and self.tool == '*') or (effort and self.tool == 'Antigravity')):
+                raise ValueError('unsupported Gemini model or tool scope')
+            if self.cache_write_per_million is not None:
+                raise ValueError('Gemini 4 implicit caching has no verified write rate')
         elif self.tool != '*':
             raise ValueError('other official sources require wildcard tool scope')
         if (self.effective_basis != 'ledger_first_seen') != (self.effective_from is not None):
@@ -202,10 +212,14 @@ def verified_prices(session: Session, org_id: str) -> list[PriceVersion]:
             if p.public_estimate and p.source_url and p.source_checked_at and p.effective_basis]
 
 
-def public_catalog(session: Session, org_id: str, *, legacy_client: bool = False) -> dict:
+def public_catalog(session: Session, org_id: str, *, legacy_client: bool = False,
+                   include_gemini: bool = False) -> dict:
     prices = verified_prices(session, org_id)
     if legacy_client:
-        prices = [p for p in prices if urlsplit(p.source_url).hostname in LEGACY_CLIENT_SOURCE_HOSTS]
+        hosts = LEGACY_CLIENT_SOURCE_HOSTS
+        if include_gemini:
+            hosts = hosts | {'aistudio.google.com'}
+        prices = [p for p in prices if urlsplit(p.source_url).hostname in hosts]
     fields = ('id', 'tool', 'model', 'currency', 'input_per_million', 'output_per_million',
               'cache_read_per_million', 'cache_write_per_million', 'effective_from',
               'source_url', 'source_checked_at', 'effective_basis')
@@ -231,7 +245,8 @@ def read_public_catalog(request: Request, session: Session = Depends(get_session
                         settings: Settings = Depends(get_settings)) -> Response:
     _consume_public_read_limit(request)
     org = resolve_public_organization(session, settings.public_org_slug)
-    result = public_catalog(session, org.id, legacy_client=True)
+    result = public_catalog(session, org.id, legacy_client=True,
+                            include_gemini=request.query_params.get('include_gemini') == '1')
     headers = {'ETag': '"' + result['version'] + '"', 'Cache-Control': 'public, max-age=60'}
     if request.headers.get('If-None-Match') == headers['ETag']:
         return Response(status_code=304, headers=headers)
@@ -242,6 +257,14 @@ def read_public_catalog(request: Request, session: Session = Depends(get_session
 def read_device_catalog(principal: DevicePrincipal = Depends(get_device_principal),
                         session: Session = Depends(get_session)) -> dict:
     return public_catalog(session, principal.device.org_id, legacy_client=True)
+
+
+# Device signatures cover the path and reject query strings. Keep the choice
+# of catalog view signed and leave the original endpoint intact.
+@router.get('/api/v1/device/price-catalog/extended')
+def read_extended_device_catalog(principal: DevicePrincipal = Depends(get_device_principal),
+                                 session: Session = Depends(get_session)) -> dict:
+    return public_catalog(session, principal.device.org_id, legacy_client=True, include_gemini=True)
 
 
 def first_seen_dates(session: Session, org_id: str) -> dict[str, date]:
@@ -376,6 +399,9 @@ def import_price(payload: OfficialPriceImport, actor: PricePrincipal = Depends(g
     except IntegrityError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail='price import conflict; retry safely') from exc
+    # The catalog hashes decimal strings. Reload the database scale so the receipt
+    # and a fresh GET agree even when the submitted rate was written as "8".
+    session.refresh(price)
     return {'price_version_id': price.id, 'created': created, 'effective_from': effective.isoformat(),
             'effective_basis': price.effective_basis, 'backfill': result,
             'catalog_version': public_catalog(session, actor.org_id)['version']}

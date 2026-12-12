@@ -125,7 +125,7 @@ struct SettingsExperimentalAgentSourcesCard: View {
                     )
                 )
 
-                Text(L("只读取本地 usage 字段，不读取对话正文。"))
+                Text(L("T3 Code、Paseo、Orca 和部分 Claude 桌面会话按 Codex 或 Claude Code 计入。只在本机查找日志，不上传对话正文。"))
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -79,6 +79,7 @@ TokenFleet 把分散在不同 AI 工具里的用量汇成一份本地日志，�
 
 - Codex：读取本地 JSONL 用量元数据并维护逐会话增量缓存；缓存异常时自动重建，必要时回退 Codex 本地 SQLite 汇总。
 - Claude Code：读取 `~/.claude/projects/**/*.jsonl` 里的 usage 元数据。
+- 开启实验来源后，T3 Code、Paseo、Orca 和部分 Claude 桌面会话的本地用量按实际使用的 Codex 或 Claude Code 计入。支持的目录和去重规则见 [Agent 支持说明](docs/AGENT_SUPPORT.md)。
 - ZCode：只读 `~/.zcode/cli/db/db.sqlite` 的独立 `model_usage` 用量表，不读取会话 transcript，也不读取 ZCode Coding Plan 剩余额度；macOS 随默认开启的实验总开关采集，Windows 在数据库存在时默认采集且不受该开关控制。
 - CC Switch（macOS）：实验支持，读取本机 `proxy_request_logs` 中成功且 token 数大于 0 的请求行。
 - 主流 Agent 实验来源（macOS 与 Windows）：Hermes Agent、WorkBuddy、CodeBuddy、Qoder、Kimi Code、OpenCode、Grok Build、Qwen Code、Cline、GitHub Copilot CLI／Chat、Antigravity、Droid、dsh、Pi 与 OpenClaw；总开关默认开启且可随时关闭，只抽取本地精确 usage 元数据。Copilot OTel 仍需用户自行开启 exporter。

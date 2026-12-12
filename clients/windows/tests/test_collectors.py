@@ -1311,6 +1311,84 @@ class CollectorTests(unittest.TestCase):
             for source in ("OpenCode", "Grok", "Qwen Code", "Cursor", "Cline"):
                 self.assertEqual(result.diagnostics.source_status[source], "ok")
 
+    def test_native_provider_homes_are_opt_in_and_deduplicated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            now = datetime.now(timezone.utc).isoformat()
+            orca = home / "AppData/Roaming/orca"
+            write_jsonl(home / ".t3/userdata/settings.json", [{"providerInstances": {
+                "work": {"driver": "codex", "config": {"homePath": "~/work"}},
+                "disabled": {"driver": "codex", "enabled": False, "config": {"homePath": "~/other"}},
+                "escape": {"driver": "codex", "config": {"homePath": "~/work/../other"}},
+                "shadow": {"driver": "codex", "config": {"shadowHomePath": "~/other"}},
+                "local": {"driver": "claudeAgent",
+                          "environment": [{"name": "CLAUDE_CONFIG_DIR", "value": "~/chat"}]},
+            }}])
+            write_jsonl(home / ".paseo/config.json", [{"agents": {"providers": {
+                "personal": {"extends": "codex", "env": {"CODEX_HOME": "~/paseo"}},
+                "claude": {"env": {"CLAUDE_CONFIG_DIR": "~/chat"}},
+            }}}])
+
+            def session(index: int) -> list[dict]:
+                return [
+                    {"type": "session_meta", "timestamp": now, "payload": {"id": f"session-{index}"}},
+                    {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    {"type": "event_msg", "timestamp": now, "payload": {"type": "token_count",
+                        "info": {"total_token_usage": codex_usage(80, 20, 40)}}},
+                ]
+
+            write_jsonl(home / ".codex/sessions/one.jsonl", session(1))
+            write_jsonl(home / "work/sessions/mirror.jsonl", session(1))
+            write_jsonl(home / "work/sessions/two.jsonl", session(2))
+            write_jsonl(home / "paseo/sessions/three.jsonl", session(3))
+            write_jsonl(orca / "codex-accounts/a/home" / "sessions/four.jsonl", session(4))
+            write_jsonl(orca / "codex-runtime-home/home" / "sessions/mirror.jsonl", session(4))
+            write_jsonl(home / "paseo/archived_sessions/old.jsonl", session(5))
+            write_jsonl(home / "other/sessions/blocked.jsonl", session(6))
+            chat = {"type": "assistant", "timestamp": now, "message": {
+                "id": "msg_shared", "model": "claude-test", "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            }}
+            write_jsonl(home / "chat/projects/one.jsonl", [chat])
+            write_jsonl(orca / "claude-profiles/b/home" / "projects/mirror.jsonl", [chat])
+            desktop = home / "AppData/Local/Packages/Claude_example/LocalCache/Roaming/Claude"
+            nested = desktop / "local-agent-mode-sessions/user/org/local_1"
+            write_jsonl(nested / "audit.jsonl", [dict(chat, message=dict(chat["message"], id="ignore"))])
+            completed = {"type": "assistant", "timestamp": now, "uuid": "stable-entry", "message": {
+                "model": "claude-test", "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2},
+            }}
+            partial = dict(completed, message={"model": "claude-test", "usage": {"input_tokens": 1}})
+            write_jsonl(nested / ".claude/projects/a/agent.jsonl", [chat, completed])
+            write_jsonl(home / "chat/projects/partial.jsonl", [partial])
+            self.assertEqual(collect_usage(home).total_tokens, 100)
+            roots = collectors_module._native_roots(home, True)
+            self.assertEqual([len(paths) for paths in roots], [5, 4])
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 419)
+            self.assertEqual({row["tool"] for row in result.buckets}, {"Codex", "Claude Code"})
+
+    def test_antigravity_completed_model_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            step = {"type": "PLANNER_RESPONSE", "status": "DONE", "source": "MODEL", "step_index": 0,
+                    "created_at": datetime.now(timezone.utc).isoformat(), "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50}
+            bad = [{"status": "RUNNING"}, {"source": "SYSTEM"}, {"type": "CHECKPOINT"},
+                   {"total_tokens": 10}, {"cache_read_tokens": -1}, {"input_tokens": True},
+                   {"model": ""}, {"input_tokens": 1.5}, {"created_at": "invalid"}]
+            filename = ".system_generated/logs/transcript.jsonl"
+            root = home / ".gemini"
+            write_jsonl(root / "antigravity-cli/brain/first" / filename,
+                        [step] + [dict(step, step_index=i, **delta) for i, delta in enumerate(bad, 1)])
+            write_jsonl(root / "antigravity/brain/first" / filename, [step])
+            write_jsonl(root / "antigravity/brain/second" / filename, [step])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 120)
+            self.assertEqual(len(result.buckets), 1)
+            self.assertEqual(result.buckets[0]["model"], "gemini-4-neon-xhigh")
+            self.assertEqual(result.buckets[0]["cache_read_tokens"], 100)
+
     def test_copilot_preference_antigravity_and_droid_cumulative_barriers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)

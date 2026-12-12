@@ -472,6 +472,7 @@ struct HistoryView: View {
         _ values: KeyPath<DailyUsage, [String: Int]>,
         kind: HistoryDimensionKind
     ) -> [HistoryDimensionRow] {
+        let selectedRows = self.selectedRows
         var totals: [String: Int] = [:]
         for row in selectedRows {
             for (name, tokens) in row[keyPath: values] where tokens > 0 {
@@ -496,20 +497,7 @@ struct HistoryView: View {
                     guard matches else { continue }
                     exactTokens += atomic.totalTokens
                     sourceTools.insert(atomic.tool)
-                    let usage = TokenPricingUsage(
-                        inputTokens: atomic.inputTokens,
-                        outputTokens: atomic.outputTokens,
-                        cacheReadTokens: atomic.cacheReadTokens,
-                        cacheWriteTokens: atomic.cacheWriteTokens,
-                        totalTokens: atomic.totalTokens,
-                        breakdownComplete: atomic.breakdownComplete
-                    )
-                    if let estimate = TokenPricingCatalog.estimate(
-                        tool: atomic.tool,
-                        model: atomic.model,
-                        usage: usage,
-                        date: day.date
-                    ) {
+                    if let estimate = appState.historyPricing.estimate(atomic, date: day.date) {
                         cost += estimate.costUSD
                         pricedTokens += estimate.pricedTokens
                         unpricedTokens += estimate.unpricedTokens
@@ -1016,6 +1004,7 @@ private struct HistoryToolDetailView: View {
 }
 
 private struct HistoryAtomicModelRow: View {
+    @EnvironmentObject private var appState: AppState
     var model: DailyAtomicUsage
     var date: String
 
@@ -1060,20 +1049,7 @@ private struct HistoryAtomicModelRow: View {
     }
 
     private var costText: String {
-        let usage = TokenPricingUsage(
-            inputTokens: model.inputTokens,
-            outputTokens: model.outputTokens,
-            cacheReadTokens: model.cacheReadTokens,
-            cacheWriteTokens: model.cacheWriteTokens,
-            totalTokens: model.totalTokens,
-            breakdownComplete: model.breakdownComplete
-        )
-        guard let estimate = TokenPricingCatalog.estimate(
-            tool: model.tool,
-            model: model.model,
-            usage: usage,
-            date: date
-        ) else {
+        guard let estimate = appState.historyPricing.estimate(model, date: date) else {
             return L("未定价")
         }
         let amount = TokenStepFormat.money(estimate.costUSD)

@@ -8,7 +8,22 @@ An organization administrator issues a dedicated credential with `POST /api/v1/p
 
 The price-only workflow can read missing-price aggregates and import a new immutable, public price version from an allowlisted official price page. It cannot select another organization, make a private price public, reprice already-priced rows, change usage labels/tokens/identities, delete data or create more credentials. Source page, verification date and effective-date basis are recorded. Unknown providers require a verified official-domain addition; no generic rate is substituted.
 
-Cursor imports are a bounded exception to wildcard tool scope: the official Composer 2.5 model page on `cursor.com` or `prod.cursor.com` accepts only `tool=Cursor` and the exact billed CSV models `composer-2.5` (Standard) and `composer-2.5-fast` (Fast). The same bare model ID in an SDK can default to Fast, so these prices never match other tools. Preview/apply and immutable-version matching retain this tool boundary; labels are never rewritten. Other official providers still require `tool=*`. An unlisted cache-write rate stays null; nonzero cache writes keep that row unpriced.
+The official Composer 2.5 model page on `cursor.com` or `prod.cursor.com` supports `tool=Cursor` and the exact billed CSV models `composer-2.5` (Standard) and `composer-2.5-fast` (Fast). The same bare model ID in an SDK can default to Fast, so these prices never match other tools. The preview and import preserve that scope and leave usage labels intact. When the cache-write rate is unknown, rows with nonzero writes stay unpriced.
+
+Gemini-aware clients request `?include_gemini=1` on the public catalog. Signed devices use `GET /api/v1/device/price-catalog/extended` so the catalog selection is covered by the path signature. The default view retains its previous allowlist. A macOS client can accept an expanded catalog at the same revision only when removing its Google entries reconstructs the exact hash of the cached legacy view. Reverting or changing a previously known entry at that revision is rejected.
+
+[Google standard pricing](https://aistudio.google.com/docs/pricing) covers exact Gemini 4 base IDs under wildcard tool scope. [Antigravity thinking levels](https://antigravity.google/docs/models/) identify additional exact model strings limited to `tool=Antigravity`. Other tools keep their own labels. Unverified tiers and router prefixes remain unpriced. Leave cache writes null. All other official sources except Cursor require wildcard scope.
+
+The following standard rates in USD per million tokens were checked on 2026-12-13. They document the scope for review. Clients fetch approved versions from the server and have no built-in fallback prices.
+
+| Model | Input | Output | Cache read | Antigravity suffixes |
+| --- | ---: | ---: | ---: | --- |
+| gemini-4-carbon | 4 | 20 | 0.20 | low, medium, high |
+| gemini-4-neon | 3 | 15 | 0.15 | low, medium, high, xhigh |
+| gemini-4-hydrogen | 1.50 | 7.50 | 0.075 | low, medium, high, xhigh |
+| [gpt-6.3-astra](https://developers.openai.com/api/docs/pricing) | 8 | 40 | 0.40 | none |
+
+GPT-6.3 Astra uses standard short-context API equivalents. Cache writes require a TTL breakdown that the daily buckets lack. These reference costs do not measure subscription payments.
 
 Historical rates verified against official pages on 2026-08-14 remain dated price versions, with evidence retained in `docs/TOKENFLEET_BETA8_PRICING.md`. They are not treated as unverified guesses. An administrator can import them with `effective_basis=historical_verified`, an explicit retained historical date and a bounded `pricing_note`; the price-only credential cannot certify history. Existing historical records and their rates/dates are not deleted or overwritten.
 

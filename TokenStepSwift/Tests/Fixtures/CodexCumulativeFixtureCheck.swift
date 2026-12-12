@@ -5,6 +5,7 @@ import Foundation
 struct CodexCumulativeFixtureCheck {
     static func main() {
         do {
+            try checkProviderHomesAndAntigravity()
             try checkPaginatedHistorySegments()
             try checkConfirmedForkSeeds()
             try checkCumulativeDeduplicationAndCompaction()
@@ -31,6 +32,94 @@ struct CodexCumulativeFixtureCheck {
         } catch {
             fputs("Codex cumulative collector fixture failed: \(error)\n", stderr)
             exit(1)
+        }
+    }
+
+    private static func checkProviderHomesAndAntigravity() throws {
+        try withFixtureHome("providers") { temporary in
+            let home = temporary.resolvingSymlinksInPath()
+            let time = "2026-12-12T12:00:00Z"
+            func write(_ name: String, _ lines: [String]) throws {
+                let url = home.appendingPathComponent(name)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            }
+            let orca = "Library/Application Support/orca/"
+            let managedCodex = orca + "codex-accounts/a/home"
+            let runtimeCodex = orca + "codex-runtime-home/home"
+            let managedClaude = orca + "claude-profiles/b/home"
+            try write(".t3/userdata/settings.json", [jsonLine(["providerInstances": [
+                "work": ["driver": "codex", "config": ["homePath": "~/work"]],
+                "disabled": ["driver": "codex", "enabled": false, "config": ["homePath": "~/other"]],
+                "shadow": ["driver": "codex", "config": ["shadowHomePath": "~/other"]],
+                "symlink": ["driver": "codex", "config": ["homePath": "~/redirect"]],
+                "escape": ["driver": "codex", "config": ["homePath": "~/work/../other"]]
+            ]])])
+            try write(".paseo/config.json", [jsonLine(["agents": ["providers": [
+                "personal": ["extends": "codex", "env": ["CODEX_HOME": "~/paseo"]],
+                "claude": ["env": ["CLAUDE_CONFIG_DIR": "~/chat"]]
+            ]]])])
+            func session(_ id: Int) -> [String] {
+                [sessionMeta(id: "00000000-0000-4000-8000-00000000000\(id)", timestamp: time),
+                 turnContext(model: "gpt-6.3-astra", timestamp: time),
+                 tokenCount(timestamp: time, cumulative: UsageVector(input: 80, output: 20, cached: 40, reasoning: 0), last: nil)]
+            }
+            try write(".codex/sessions/one.jsonl", session(1))
+            try write("work/sessions/mirror.jsonl", session(1))
+            try write("work/sessions/two.jsonl", session(2))
+            try write("paseo/sessions/three.jsonl", session(3))
+            try write(managedCodex + "/sessions/four.jsonl", session(4))
+            try write(runtimeCodex + "/sessions/mirror.jsonl", session(4))
+            try write("paseo/archived_sessions/old.jsonl", session(5))
+            try write("other/sessions/blocked.jsonl", session(6))
+            try FileManager.default.createSymbolicLink(at: home.appendingPathComponent("redirect"),
+                withDestinationURL: home.appendingPathComponent("other"))
+            let assistant = jsonLine(["type": "assistant", "timestamp": time, "message": [
+                "id": "msg_shared", "model": "claude-test", "stop_reason": "end_turn",
+                "usage": ["input_tokens": 10, "output_tokens": 2]]])
+            try write("chat/projects/one.jsonl", [assistant])
+            try write(managedClaude + "/projects/copy.jsonl", [assistant])
+            let desktop = "Library/Application Support/Claude/local-agent-mode-sessions/user/org/local_1/"
+            try write(desktop + "audit.jsonl", [assistant.replacingOccurrences(of: "msg_shared", with: "audit_only")])
+            let final = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
+                "message": ["model": "claude-test", "stop_reason": "end_turn",
+                            "usage": ["input_tokens": 5, "output_tokens": 2]]])
+            let partial = jsonLine(["type": "assistant", "timestamp": "2026-12-12T12:01:00Z",
+                "uuid": "stable-entry", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            try write(desktop + ".claude/projects/a/agent.jsonl", [assistant, final])
+            try write(".claude/projects/b/partial.jsonl", [partial])
+            let off = UsageCollector.nativeRoots(homeURL: home, includeExperimental: false, environment: [:])
+            try expectEqual(off.codex.count + off.claude.count, 2, "extra roots are opt-in")
+            let roots = UsageCollector.nativeRoots(homeURL: home, includeExperimental: true, environment: [:])
+            try expectEqual(roots.codex.count, 5, "only active, safe native roots")
+            try expectEqual(roots.claude.count, 4, "Paseo, Orca and nested native Claude homes")
+            let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots.codex, claudeRootURLs: roots.claude)
+            try expectEqual(full.totals.tokens, 419, "one count per native session and Claude response")
+            for _ in 1...2 {
+                let incremental = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots.codex, cacheURL: home.appendingPathComponent("fixture.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+                try expectEqual(incremental.totals.tokens, 400, "cold and warm incremental deduplication")
+            }
+
+            let step: [String: Any] = ["type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                "step_index": 0, "created_at": time, "model": "gemini-4-neon-xhigh",
+                "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50]
+            let bad: [[String: Any]] = [["status": "RUNNING"], ["source": "SYSTEM"], ["type": "CHECKPOINT"],
+                ["input_tokens": true], ["cache_read_tokens": -1], ["total_tokens": 10], ["model": ""],
+                ["input_tokens": 1.5], ["status": "ERROR"], ["created_at": "invalid"]]
+            let lines = bad.enumerated().map { i, changes in
+                jsonLine(step.merging(["step_index": i + 1]) { _, new in new }.merging(changes) { _, new in new })
+            }
+            let file = "/.system_generated/logs/transcript.jsonl"
+            try write("cli/brain/first" + file, [jsonLine(step)] + lines)
+            try write("ide/brain/first" + file, [jsonLine(step)])
+            try write("ide/brain/second" + file, [jsonLine(step)])
+            let ag = UsageCollector.collectUsageSnapshotForTests(
+                antigravityRootURLs: ["cli", "ide"].map { home.appendingPathComponent($0 + "/brain") },
+                includeExperimentalAgentSources: true)
+            try expectEqual(ag.totals.tokens, 120, "only completed model steps, cache reads added once")
+            try expectEqual(ag.sources["Antigravity"]?.records, 2, "deduplicate by session and step")
         }
     }
 

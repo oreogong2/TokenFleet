@@ -65,6 +65,9 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         do {
             try requireIsolatedAppPaths()
             try await runOfflineRecoveryCheck()
+            #if TOKENFLEET_IMPORT_APP_MODULE
+            try await checkStartupSnapshot()
+            #endif
             print("PASS: team sync offline backoff and recovery preserve local usage")
         } catch {
             fputs("Team sync offline recovery fixture failed: \(error.localizedDescription)\n", stderr)
@@ -177,6 +180,22 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
             "Team sync wrote to the local usage snapshot path"
         )
     }
+
+    #if TOKENFLEET_IMPORT_APP_MODULE
+    @MainActor
+    private static func checkStartupSnapshot() async throws {
+        let missing = AppState(isolatedSnapshotOnly: ())
+        await missing.waitForInitialSnapshot()
+        try expect(missing.snapshotForSync == nil, "missing cache became a zero upload")
+        try FileManager.default.createDirectory(at: AppPaths.usageJSON.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try JSONEncoder().encode(exactSnapshot()).write(to: AppPaths.usageJSON)
+        let state = AppState(isolatedSnapshotOnly: ())
+        try expect(state.snapshotForSync == nil, "temporary startup value exposed for sync")
+        await state.waitForInitialSnapshot()
+        try expect(state.snapshotForSync?.totals.tokens == 10, "loaded cache did not become available for sync")
+    }
+    #endif
 
     private static func exactSnapshot() -> UsageSnapshot {
         UsageSnapshot(

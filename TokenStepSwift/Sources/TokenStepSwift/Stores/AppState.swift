@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 @MainActor
 final class AppState: ObservableObject {
     @Published private(set) var snapshot: UsageSnapshot = .empty
+    private(set) var historyPricing = HistoryPricingIndex()
+    private var initialSnapshotTask: Task<Void, Never>?
     @Published private(set) var settings: TokenStepSettings = .defaults
     @Published private(set) var isRefreshing = false
     @Published private(set) var autostartEnabled = false
@@ -90,7 +92,8 @@ final class AppState: ObservableObject {
 
     private init(communityServerOrigin: URL?) {
         fixedCommunityServerOrigin = communityServerOrigin
-        load()
+        loadSettings()
+        startSnapshotLoad()
         loadInitialTeamSyncState()
         scheduleInitialUsageRefresh()
         applyDefaultAutostartIfNeeded()
@@ -104,6 +107,7 @@ final class AppState: ObservableObject {
         timer?.invalidate()
         foregroundTimer?.invalidate()
         teamSyncTimer?.invalidate()
+        initialSnapshotTask?.cancel()
         initialUsageRefreshTask?.cancel()
         teamSyncStateLoadTask?.cancel()
     }
@@ -304,16 +308,63 @@ final class AppState: ObservableObject {
         }
     }
 
-    func load() {
-        defer { MemoryPressure.relieveAllocatorPressure() }
+    private struct CachedUsage {
+        let snapshot: UsageSnapshot
+        let pricing: HistoryPricingIndex
+        let cursorCount: Int?
+        let recalibration: Bool
+        let reestimation: Bool
+
+        static func read() -> Self {
+            defer { MemoryPressure.relieveAllocatorPressure() }
+            let snapshot = (try? DataService.loadSnapshot()) ?? .empty
+            let pricing = TokenPricingCatalog.context
+            return Self(snapshot: snapshot, pricing: HistoryPricingIndex(days: snapshot.daily, pricing: pricing),
+                cursorCount: CursorUsageImportStore.recordCount(),
+                recalibration: DataService.hasPendingUsageRecalibrationNotice(for: snapshot),
+                reestimation: DataService.hasPendingPricingReestimationNotice(for: snapshot))
+        }
+    }
+
+    private func applyCachedUsage(_ cached: CachedUsage) {
+        historyPricing = cached.pricing
+        snapshot = cached.snapshot
+        cursorImportedUsageRecordCount = cached.cursorCount
+        showsUsageRecalibrationNotice = cached.recalibration
+        showsPricingReestimationNotice = cached.reestimation
+    }
+
+    private func startSnapshotLoad() {
+        initialSnapshotTask = Task { [weak self] in
+            let cached = await Task.detached(priority: .userInitiated) { CachedUsage.read() }.value
+            guard !Task.isCancelled, let self else { return }
+            self.applyCachedUsage(cached)
+            self.initialSnapshotTask = nil
+        }
+    }
+
+    func waitForInitialSnapshot() async {
+        await initialSnapshotTask?.value
+    }
+
+    var snapshotForSync: UsageSnapshot? {
+        guard initialSnapshotTask == nil, snapshot.generatedAt != nil || !snapshot.daily.isEmpty else { return nil }
+        return snapshot
+    }
+
+    #if TOKENSTEP_TESTING
+    // Exercise the real async cache load without starting timers, credentials or networking.
+    init(isolatedSnapshotOnly: Void) {
+        fixedCommunityServerOrigin = nil
+        startSnapshotLoad()
+    }
+    #endif
+
+    private func loadSettings() {
         let loadedSettings = DataService.loadSettings()
         TokenStepLocalization.apply(loadedSettings.language)
         TokenStepThemeRuntime.apply(loadedSettings.theme)
         settings = loadedSettings
-        snapshot = (try? DataService.loadSnapshot()) ?? .empty
-        cursorImportedUsageRecordCount = CursorUsageImportStore.recordCount()
-        showsUsageRecalibrationNotice = DataService.hasPendingUsageRecalibrationNotice(for: snapshot)
-        showsPricingReestimationNotice = DataService.hasPendingPricingReestimationNotice(for: snapshot)
         if !loadedSettings.showCodexQuota {
             codexQuota = .unavailable
             claudeQuota = .unavailable
@@ -363,8 +414,12 @@ final class AppState: ObservableObject {
             } catch {
                 lastError = error.localizedDescription
             }
+            // Publish the refreshed snapshot before sync. Never upload the temporary
+            // empty startup value or let the initial load overwrite a newer result.
+            await initialSnapshotTask?.value
             if outcome != .unchanged {
-                load()
+                let cached = await Task.detached(priority: .utility) { CachedUsage.read() }.value
+                applyCachedUsage(cached)
             }
             if collectionSucceeded, outcome != .updatedWhileSourcesChanged {
                 lastUsageObservedAt = Date()
@@ -381,6 +436,13 @@ final class AppState: ObservableObject {
     }
 
     func refreshForForeground(now: Date = Date()) {
+        if let initialSnapshotTask {
+            Task { [weak self] in
+                await initialSnapshotTask.value
+                self?.refreshForForeground()
+            }
+            return
+        }
         let snapshotDate = UsageSnapshotRefreshPolicy.generatedDate(snapshot.generatedAt)
         let freshestObservation = [snapshotDate, lastUsageObservedAt]
             .compactMap { $0 }
@@ -680,7 +742,15 @@ final class AppState: ObservableObject {
     }
 
     func syncTeamUsage(force: Bool) {
-        guard let fixedCommunityServerOrigin,
+        if let initialSnapshotTask {
+            Task { [weak self] in
+                await initialSnapshotTask.value
+                self?.syncTeamUsage(force: force)
+            }
+            return
+        }
+        guard let snapshotToSync = snapshotForSync,
+              let fixedCommunityServerOrigin,
               TeamSyncCredentialStorageAvailability.isAvailable,
               settings.teamSyncEnabled,
               isCommunitySyncEnrollmentCompatible,
@@ -692,7 +762,6 @@ final class AppState: ObservableObject {
         if force {
             teamSyncActionError = nil
         }
-        let snapshotToSync = snapshot
         Task {
             do {
                 let state = try await TeamSyncService.live.synchronize(
@@ -1104,6 +1173,8 @@ final class AppState: ObservableObject {
         let delay = InitialUsageRefreshPolicy.delaySeconds(for: .automaticStartup)
         initialUsageRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.waitForInitialSnapshot()
             guard !Task.isCancelled else { return }
             self?.refreshIfSnapshotIsStale()
         }

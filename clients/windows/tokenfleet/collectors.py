@@ -261,6 +261,135 @@ class CodexScan:
     compressed_source: bool = False
 
 
+def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], list[Path]]:
+    """Only discover native log directories, never import an orchestrator's usage summary."""
+    codex = [home / ".codex" / "sessions"]
+    claude = [home / ".claude" / "projects"]
+    if not include_experimental:
+        return codex, claude
+    base = home.resolve()
+
+    def local(path: Path) -> bool:
+        # Check lexical containment before touching any configured / UNC path.
+        if not path.is_absolute() or ".." in path.parts or path == home or not path.is_relative_to(home):
+            return False
+        try:
+            cursor = home
+            for part in path.relative_to(home).parts:
+                cursor /= part
+                if cursor.is_symlink() or getattr(cursor, "is_junction", lambda: False)():
+                    return False
+            return path.resolve().is_relative_to(base)
+        except (ValueError, OSError, RuntimeError):
+            return False
+
+    def location(raw: Any) -> Path | None:
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > 4096 or "\0" in raw:
+            return None
+        value = raw.strip()
+        path = home / value[2:] if value.startswith(("~/", "~\\")) else Path(value)
+        return path if local(path) else None
+
+    def add(driver: str, value: Any) -> None:
+        root = location(value)
+        if root is None:
+            return
+        roots, child = (codex, "sessions") if driver == "codex" else (claude, "projects")
+        path = root / child
+        if len(roots) < 65 and path not in roots and local(path) and path.is_dir():
+            roots.append(path)
+
+    def config(variable: str, default: str, filename: str) -> dict:
+        directory = location(os.environ.get(variable, default))
+        if directory is None:
+            return {}
+        path = directory / filename
+        try:
+            if local(path) and path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+                with path.open("rb") as stream:
+                    data = json.loads(stream.read(2 * 1024 * 1024 + 1))
+                return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, RecursionError):
+            pass
+        return {}
+
+    for driver, name in (("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR")):
+        add(driver, os.environ.get(name))
+    instances = config("T3CODE_HOME", "~/.t3", "userdata/settings.json").get("providerInstances")
+    if isinstance(instances, dict):
+        for key, item in instances.items():
+            if not isinstance(item, dict) or item.get("enabled") is False:
+                continue
+            driver = item.get("driver", key)
+            if driver not in ("codex", "claudeAgent"):
+                continue
+            settings = item.get("config")
+            settings = settings if isinstance(settings, dict) else {}
+            value = settings.get("homePath")
+            # A shadow home shares the base sessions. Do not scan the overlay.
+            if not (isinstance(value, str) and value.strip()) and not settings.get("shadowHomePath"):
+                name = "CODEX_HOME" if driver == "codex" else "CLAUDE_CONFIG_DIR"
+                env = item.get("environment")
+                if isinstance(env, list):
+                    value = next((e.get("value") for e in reversed(env)
+                                  if isinstance(e, dict) and e.get("name") == name), None)
+            add(driver, value)
+    agents = config("PASEO_HOME", "~/.paseo", "config.json").get("agents")
+    providers = agents.get("providers") if isinstance(agents, dict) else None
+    if isinstance(providers, dict):
+        for key, item in providers.items():
+            if not isinstance(item, dict) or item.get("enabled") is False:
+                continue
+            driver, env = item.get("extends", key), item.get("env")
+            if driver in ("codex", "claude") and isinstance(env, dict):
+                add(driver, env.get("CODEX_HOME" if driver == "codex" else "CLAUDE_CONFIG_DIR"))
+    roaming = location(os.environ.get("APPDATA")) or home / "AppData" / "Roaming"
+    orca = roaming / "orca"
+    add("codex", os.fspath(orca / "codex-runtime-home" / "home"))
+    for driver, group in (("codex", "codex-accounts"), ("claude", "claude-profiles")):
+        parent = orca / group
+        if local(parent) and parent.is_dir():
+            try:
+                for account in sorted(parent.iterdir())[:64]:
+                    if not account.name.startswith("."):
+                        add(driver, os.fspath(account / "home"))
+            except OSError:
+                continue
+    # Only Claude Desktop's native project files have per-message Claude Code
+    # semantics. Do not consume cumulative audit events or ordinary chat storage.
+    def children(directory: Path, limit: int) -> list[Path]:
+        if not local(directory) or not directory.is_dir():
+            return []
+        try:
+            return sorted(p for p in directory.iterdir() if not p.name.startswith("."))[:limit]
+        except OSError:
+            return []
+
+    local_data = location(os.environ.get("LOCALAPPDATA")) or home / "AppData" / "Local"
+    desktop_roots = [roaming / "Claude" / "local-agent-mode-sessions"]
+    packages = local_data / "Packages"
+    if local(packages) and packages.is_dir():
+        try:
+            desktop_roots.extend(p / "LocalCache/Roaming/Claude/local-agent-mode-sessions"
+                                 for p in sorted(packages.glob("Claude_*"))[:16])
+        except OSError:
+            pass
+    remaining = 512
+    for desktop in desktop_roots:
+        for account in children(desktop, 32):
+            for org in children(account, 32):
+                for session in children(org, 1024):
+                    if not session.name.startswith("local_"):
+                        continue
+                    if not remaining:
+                        return codex, claude
+                    remaining -= 1
+                    projects = session / ".claude/projects"
+                    if local(projects) and projects.is_dir() and projects not in claude:
+                        claude.append(projects)
+    return codex, claude
+
+
 def collect_usage(
     home: Path,
     *,
@@ -274,14 +403,27 @@ def collect_usage(
     diagnostics = CollectionDiagnostics()
     diagnostics.experimental_sources_enabled = include_experimental
     diagnostics.scan_paths = experimental_scan_paths(home) if include_experimental else {}
-    codex_history_paths = [path for root in ("sessions", "archived_sessions")
-                           for path in _jsonl_files(home / ".codex" / root, datetime.min.replace(tzinfo=timezone.utc))]
-    # Archives are lookup-only unless a live rollout explicitly references them.
-    codex_paths = _jsonl_files(home / ".codex" / "sessions", cutoff)
-    codex_history_paths += [path for root in ("sessions", "archived_sessions")
-                            for path in (home / ".codex" / root).rglob("*.jsonl.zst")
-                            if path.is_file() and not path.is_symlink()]
-    claude_paths = _jsonl_files(home / ".claude" / "projects", cutoff)
+    codex_roots, claude_roots = _native_roots(home, include_experimental)
+    # One logical collector per provider preserves cross-home IDs and history bases.
+    # Archives remain lookup-only. Never traverse a redirected archive of an extra profile.
+    codex_paths, codex_history_paths = [], []
+    for i, root in enumerate(codex_roots):
+        for directory in (root, root.parent / "archived_sessions"):
+            if i and (directory.is_symlink() or getattr(directory, "is_junction", lambda: False)()):
+                continue
+            for path in _jsonl_files(directory, datetime.min.replace(tzinfo=timezone.utc)):
+                if i and path.is_symlink():
+                    continue
+                codex_history_paths.append(path)
+                try:
+                    if directory == root and path.stat().st_mtime >= cutoff.timestamp():
+                        codex_paths.append(path)
+                except OSError:
+                    continue
+            codex_history_paths.extend(p for p in directory.rglob("*.jsonl.zst")
+                                       if p.is_file() and not p.is_symlink())
+    claude_paths = [p for i, root in enumerate(claude_roots) for p in _jsonl_files(root, cutoff)
+                    if not i or not p.is_symlink()]
     if len(codex_paths) + len(claude_paths) > MAX_SOURCE_FILES:
         raise RuntimeError("too many local JSONL files to scan safely")
     diagnostics.source_files["Codex"] = len(codex_paths)
@@ -2738,6 +2880,28 @@ def _prefer_copilot_session_store(store: _SourceResult, otel: _SourceResult) -> 
             otel.status = "deduped_by_session_store"
 
 
+def _antigravity_step(obj: dict[str, Any], path: Path, line_number: int) -> UsageRecord | None:
+    # PLANNER_RESPONSE reports uncached input separately from cache reads.
+    if (obj.get("source") != "MODEL" or obj.get("status") != "DONE"
+            or path.parent.name != "logs" or path.parent.parent.name != ".system_generated"):
+        return None
+    step, model = obj.get("step_index"), obj.get("model")
+    timestamp = _parse_time(obj.get("created_at"))
+    if (type(step) is not int or not 0 <= step <= 2**63 - 1 or timestamp is None
+            or not isinstance(model, str) or _model(model) == "unknown"):
+        return None
+    raw, output, read, write = (obj.get("input_tokens"), obj.get("output_tokens"),
+                                obj.get("cache_read_tokens"), obj.get("cache_write_tokens", 0))
+    if any(type(n) is not int or not 0 <= n <= MAX_TOKEN_VALUE for n in (raw, output, read, write)):
+        return None
+    counts = UsageCounts(raw + read + write, output, read, write)
+    total = obj.get("total_tokens", counts.total)
+    if type(total) is not int or total != counts.total or not 0 < total <= MAX_TOKEN_VALUE:
+        return None
+    return UsageRecord(_day(timestamp) or "", "Antigravity", _model(model), counts, timestamp,
+                       f"step:{step}", path.parents[2].name, os.fspath(path), line_number, "local_transcript_step")
+
+
 def _collect_result_usage_jsonl(
     tool: str,
     roots: list[Path],
@@ -2761,8 +2925,20 @@ def _collect_result_usage_jsonl(
     skipped = 0
     incomplete: set[tuple[str, str, str]] = set()
     markers = tuple(f'"{key}"'.encode("utf-8") for key in usage_keys)
+    if tool == "Antigravity":
+        markers += (b'"PLANNER_RESPONSE"',)
     for path in files:
         for line_number, obj in enumerate(_json_lines(path, matching_any=markers), start=1):
+            if tool == "Antigravity" and obj.get("type") == "PLANNER_RESPONSE":
+                step = _antigravity_step(obj, path, line_number)
+                if step is None:
+                    skipped += 1
+                    continue
+                key = f"planner|{step.session_id}|{step.request_id}"
+                if key not in seen:
+                    records.append(step)
+                    seen.add(key)
+                continue
             event_type = (_first_string(obj.get("type"), obj.get("event")) or "").lower()
             if not any(term in event_type for term in ("result", "complete", "assistant_message", "response")) and event_type != "assistant":
                 # This drops Antigravity statusline values and Droid's

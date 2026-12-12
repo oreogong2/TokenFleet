@@ -22,7 +22,7 @@ struct Beta8FinalViewsRender {
     private static let serverOrigin = Beta8CommunityRenderFixture.serverOrigin
 
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         _ = NSApplication.shared
         try validateIsolation()
         try validateSparseCalendarWindow()
@@ -60,6 +60,7 @@ struct Beta8FinalViewsRender {
         )
 
         let appState = AppState(testingCommunityServerOrigin: serverOrigin)
+        await appState.waitForInitialSnapshot()
         appState.applyCommunityRenderFixture(rank: rank, leaderboard: leaderboard)
         appState.applyQuotaRenderFixture(
             codex: fixtureQuota(fiveHourUsed: 23, sevenDayUsed: 41),

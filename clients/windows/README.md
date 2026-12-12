@@ -15,6 +15,10 @@ issues a separate one-time code for every device.
 
 - Native Codex JSONL under `%USERPROFILE%\.codex\sessions`.
 - Native Claude Code JSONL under `%USERPROFILE%\.claude\projects`.
+- With experimental sources enabled, native profiles from T3 Code, Paseo, Orca
+  and supported local Claude Desktop sessions also count toward Codex or Claude
+  Code. Shared provider records are deduplicated. See the
+  [supported layouts](../../docs/AGENT_SUPPORT.md) for scope and limitations.
 - ZCode 0.16.5-compatible request usage under
   `%USERPROFILE%\.zcode\cli\db\db.sqlite`. TokenFleet opens the database
   read-only and queries only completed rows from `model_usage`; it never opens

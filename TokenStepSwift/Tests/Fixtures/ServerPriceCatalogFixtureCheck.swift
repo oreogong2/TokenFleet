@@ -31,6 +31,45 @@ struct ServerPriceCatalogFixtureCheck {
             try expect(catalog.estimate(tool: "Codex", model: "router/gpt-6-sol", usage: usage, date: "2026-09-26", pricingVersion: context.pricingVersion) == nil, "arbitrary router guessed")
         }
         let body = try JSONSerialization.jsonObject(with: payload) as! [String: Any]
+        try expect(ServerTokenPriceCatalog.validDay("2000-02-29")
+            && !ServerTokenPriceCatalog.validDay("2026-02-29")
+            && !ServerTokenPriceCatalog.validDay("2026-04-31"), "calendar validation")
+        let rows = body["prices"] as! [[String: Any]]
+        var google = rows[0]
+        google["id"] = "10000000-0000-4000-8000-000000000001"
+        google["tool"] = "Antigravity"
+        google["model"] = "gemini-4-neon-xhigh"
+        google["source_url"] = "https://aistudio.google.com/docs/pricing"
+        google["input_per_million"] = "3"
+        google["cache_write_per_million"] = NSNull()
+        let expanded = try replacing(payload, ["prices": rows + [google]])
+        let rich = try ServerTokenPriceCatalog.decode(expanded)
+        try expect(rich.legacyProjectionVersion == catalog.version, "wrong legacy catalog fingerprint")
+        var changed = rows
+        changed[0]["input_per_million"] = "999"
+        do {
+            _ = try TokenPriceCatalogCache.save(replacing(payload, ["prices": changed + [google]]), origin: origin, at: file)
+            throw failure("same-revision mutation accepted")
+        } catch TokenPriceCatalogError.staleCatalog {}
+        try expect(TokenPriceCatalogCache.save(expanded, origin: origin, at: file), "same-revision opt-in upgrade")
+        do {
+            _ = try TokenPriceCatalogCache.save(payload, origin: origin, at: file)
+            throw failure("same-revision downgrade accepted")
+        } catch TokenPriceCatalogError.staleCatalog {}
+        let single = TokenPricingUsage(inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0,
+            cacheWriteTokens: 0, totalTokens: 1_000_000, breakdownComplete: true)
+        for tool in ["Antigravity", "Codex"] {
+            let cost = rich.estimate(tool: tool, model: "gemini-4-neon-xhigh", usage: single,
+                date: "2026-12-13", pricingVersion: "fixture")?.costUSD
+            try expect(cost == (tool == "Antigravity" ? 3.0 : nil), "Gemini effort escaped tool scope")
+        }
+        for invalid in [["tool": "*"], ["model": "gemini-4-carbon-xhigh"], ["cache_write_per_million": "0"]] {
+            let bad = google.merging(invalid) { _, new in new }
+            do {
+                _ = try ServerTokenPriceCatalog.decode(replacing(payload, ["prices": rows + [bad]]))
+                throw failure("unsupported Gemini scope, effort or rate accepted")
+            } catch is TokenPriceCatalogError {}
+        }
         for key in ["cache_read_per_million", "cache_write_per_million"] {
             var rows = body["prices"] as! [[String: Any]]
             rows[1][key] = NSNull()
@@ -58,6 +97,12 @@ struct ServerPriceCatalogFixtureCheck {
         _ = try sqlite(db, sql)
         let snapshot = UsageCollector.collectCCSwitchProxyUsageSnapshot(databaseURL: db, pricing: context)
         try expect(snapshot.totals.tokens == 1_000_000, "Token counters changed")
+        let index = HistoryPricingIndex(days: snapshot.daily, pricing: context)
+        let day = snapshot.daily[0]
+        var atomic = day.atomicUsage![0]
+        try expect(index.estimate(atomic, date: day.date)?.costUSD == 1.25, "history index changed the estimate")
+        atomic.outputTokens += 1
+        try expect(index.estimate(atomic, date: day.date) == nil, "stale estimate reused for changed counters")
         try expect(snapshot.totals.cost == 1.25, "source invoice overrides server estimate")
         try expect(snapshot.daily.first?.atomicUsage?.first?.model == "gpt-6-sol", "model key changed")
         try expect(sqlite(db, "SELECT total_cost_usd FROM proxy_request_logs;").trimmingCharacters(in: .whitespacesAndNewlines) == "99", "source invoice mutated")

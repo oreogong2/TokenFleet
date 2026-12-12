@@ -30,11 +30,26 @@ beta.11 在 macOS 与 Windows 默认开启实验 Agent 来源总开关，升级�
 | Cursor | 用户从 Cursor Dashboard 主动导入的 Usage CSV | 按新旧表头解析逐请求精确 token 与实际费用，重复导入自动去重；TokenFleet 只持久化时间、模型、token 和费用字段，不保留原始 CSV、账号或会话正文。个人账号没有公开稳定的逐请求 API，因此不读取 Cursor 登录态；团队管理员 API Key 后续作为独立入口。 |
 | Cline | `~/.cline/data/sessions/**/*.messages.json`；兼容旧版 VS Code `globalStorage/**/tasks/*/ui_messages.json` | 新版按官方 messages v1 合约读取 assistant 终态的模型、精确 token 与成本；旧版合并 `api_req_started` / `api_req_finished`，并兼容 deleted/subagent usage。迁移后同 ID 新旧任务只计新版，且不读取消息正文。新版 `inputTokens` 已包含缓存，不重复加 cache。 |
 | GitHub Copilot CLI / Chat | `${COPILOT_HOME:-~/.copilot}/session-store.db`；`COPILOT_OTEL_FILE_EXPORTER_PATH`；兼容 `~/.copilot/otel` | 当前 CLI 优先读取 `assistant_usage_events` 逐请求记录；旧版 CLI 与 Copilot Chat 读取 OpenTelemetry file exporter 中的 `chat` span，忽略 `invoke_agent` 根 span。同 session 且位于 store 覆盖窗口的 CLI OTel 会被压制；OTel 缺 conversation/session ID 时，只在 store 已覆盖的同一天压制 trace-ID fallback，较早历史与 Chat 仍保留。 |
-| Antigravity | `~/.gemini/antigravity*/brain/**/.system_generated/logs/transcript.jsonl` | 只读取 assistant / response / result / completed 记录的逐次 usage 或 usageMetadata；不累计 statusline 的 current_usage。支持 input、output、cache、thinking 和 total，已覆盖隐藏日志目录，仍待真实版本样本校准。 |
+| Antigravity | `~/.gemini/antigravity*/brain/**/.system_generated/logs/transcript.jsonl` | 兼容逐次 usage / usageMetadata 和新版 PLANNER_RESPONSE。新版只计 MODEL 发出的 DONE 步骤，按会话和步骤编号去重，未缓存输入、缓存读写和输出各计一次。跳过状态栏、系统检查点和字段矛盾的记录。 |
 | Droid | `~/.factory/projects/**/session.jsonl` | 按 Factory SDK 的 result `tokenUsage` 统计逐轮精确 token；主动跳过累计 `TokenUsageUpdate`，避免重复。已通过协议 fixture，仍待真实版本样本校准。 |
 | dsh | `${DSH_HOME:-~/.dsh}/sessions/**/session.jsonl.zstd`；兼容未压缩 `session.jsonl` | 按 DeepSeek Harness session 协议统计 `assistant/chunk usage`，没有 usage chunk 时才回退 message usage。压缩日志需要本机可执行的 `zstd`；全部不可读时显示 `missing_decoder`，明文可计但另有压缩-only 会话时显示 `partial_missing_decoder`，不会把缺失部分静默伪装成完整统计。 |
 | Pi | `${PI_CODING_AGENT_SESSION_DIR:-${PI_CODING_AGENT_DIR:-~/.pi/agent}/sessions}/**/*.jsonl` | 按官方 session v3 合约读取 assistant message 的模型、provider、精确 usage 与实际成本；按 session ID + entry ID 去重，不保留正文。Pi 是模型路由器，实际模型名原样进入模型统计。 |
 | OpenClaw | `${OPENCLAW_HOME:-${OPENCLAW_STATE_DIR:-~/.openclaw}}/agents/*/agent/openclaw-agent.sqlite`，兼容旧版/归档 `sessions/*.jsonl*` | 读取当前 `transcript_events.event_json` 的 assistant usage，并兼容 reset、deleted 和 SQLite 导入归档；按 session ID + event ID 跨 SQLite/JSONL 去重，保留模型、cache 和实际成本，不保存正文。远程 Gateway 的数据只存在远端主机，本地客户端不会假装已采集。 |
+
+### 通过其他客户端使用 Codex 和 Claude Code
+
+榜单按实际运行的工具归类。例如在 T3 Code 里调用 Codex，消耗计入 Codex。多个客户端共用默认目录时只统计一次。打开实验来源后还会查找下列独立目录，关闭后只保留两个工具的默认目录。远程主机或容器上的日志需要在实际运行工具的环境里采集。
+
+| 客户端 | 额外查找范围 |
+| --- | --- |
+| [T3 Code](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/project/AgentSessionScanner.ts) | `~/.t3/userdata/settings.json` 内启用的 Codex、Claude Agent 实例指定的 homePath 或环境变量。共享的 shadow home 跳过。 |
+| [Paseo](https://github.com/getpaseo/paseo/blob/main/docs/data-model.md) | `~/.paseo/config.json` 中 agents.providers 为 Codex、Claude 或其衍生配置指定的 CODEX_HOME、CLAUDE_CONFIG_DIR。 |
+| [Orca](https://github.com/stablyai/orca/blob/main/src/main/codex-usage/codex-session-file-discovery.ts) | macOS 的 Application Support/orca 或 Windows 的 %APPDATA%/orca 下的 codex-runtime-home、codex-accounts、claude-profiles 各自的 home。 |
+| [Claude 桌面端的部分本地会话](https://github.com/ccusage/ccusage/issues/1200) | 兼容 Claude 的 `local-agent-mode-sessions/*/*/local_*/.claude/projects`，包括 Windows 商店安装目录。仅统计原生 assistant 用量，普通聊天、仅有 audit.jsonl 汇总或没有本机日志的云端会话不在此范围。 |
+
+TokenFleet 也识别进程可见的 CODEX_HOME、CLAUDE_CONFIG_DIR、T3CODE_HOME 和 PASEO_HOME。扩展目录须位于当前用户主目录内。仅在本机解析配置以定位日志，不上传配置、路径、对话正文或身份凭据。Codex 复用原生会话和分段去重规则，归档仅用于还原历史基线。Claude Code 按消息 ID、请求 ID 或事件 UUID 合并镜像记录，优先使用终态。没有可靠的逐次记录时，不通过额度百分比估算 Token。
+
+为限制后台扫描，配置文件最大 2 MiB，每个原生工具最多额外发现 64 个配置目录。Claude 桌面端另外检查最多 512 个本地会话目录，超出范围的记录可能漏计。这些路径已用合成目录和日志校验。不同客户端版本和安装方式仍需单独核实。
 
 ## ZCode（macOS 随实验总开关；Windows 自动识别且不受开关控制）
 
