@@ -49,13 +49,16 @@ struct PopoverPanelView: View {
             PopoverFooterView()
         }
         .frame(width: 625)
-        .background(Color.tokenSurface)
         .clipShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 25, style: .continuous)
+                .fill(Color.tokenSurface)
+                .shadow(color: Color.black.opacity(0.24), radius: 34, x: 0, y: 20)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 25, style: .continuous)
                 .stroke(Color.black.opacity(0.12))
         )
-        .shadow(color: Color.black.opacity(0.24), radius: 34, x: 0, y: 20)
         .id(appState.appearanceID)
         .onAppear {
             if !isScreenshotRendering {

@@ -23,7 +23,8 @@ enum UsageStreakCalculator {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let startOfToday = calendar.startOfDay(for: now)
-        let today = dayString(startOfToday, timeZone: timeZone)
+        let formatter = dateFormatter(timeZone: timeZone)
+        let today = formatter.string(from: startOfToday)
         let isActiveToday = activeDates.contains(today)
         let endingDay = isActiveToday
             ? startOfToday
@@ -36,12 +37,12 @@ enum UsageStreakCalculator {
                 isLowerBound: false
             )
         }
-        let endingDate = dayString(endingDay, timeZone: timeZone)
+        let endingDate = formatter.string(from: endingDay)
         let days = consecutiveDays(
             endingOn: endingDay,
             activeDates: activeDates,
             calendar: calendar,
-            timeZone: timeZone
+            formatter: formatter
         )
         return UsageStreak(
             days: days,
@@ -66,7 +67,8 @@ enum UsageStreakCalculator {
     ) -> UsageStreakMeasurement {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        guard let endingDay = dateFormatter(timeZone: timeZone).date(from: date) else {
+        let formatter = dateFormatter(timeZone: timeZone)
+        guard let endingDay = formatter.date(from: date) else {
             return UsageStreakMeasurement(days: 0, isLowerBound: false)
         }
         let activeDates = Set(rows.filter { $0.totalTokens > 0 }.map(\.date))
@@ -74,7 +76,7 @@ enum UsageStreakCalculator {
             endingOn: endingDay,
             activeDates: activeDates,
             calendar: calendar,
-            timeZone: timeZone
+            formatter: formatter
         )
         return UsageStreakMeasurement(
             days: days,
@@ -124,11 +126,11 @@ enum UsageStreakCalculator {
         endingOn endingDay: Date,
         activeDates: Set<String>,
         calendar: Calendar,
-        timeZone: TimeZone
+        formatter: DateFormatter
     ) -> Int {
         var days = 0
         var cursor = endingDay
-        while activeDates.contains(dayString(cursor, timeZone: timeZone)) {
+        while activeDates.contains(formatter.string(from: cursor)) {
             days += 1
             guard let previous = calendar.date(byAdding: .day, value: -1, to: cursor) else {
                 break
@@ -136,10 +138,6 @@ enum UsageStreakCalculator {
             cursor = previous
         }
         return days
-    }
-
-    private static func dayString(_ date: Date, timeZone: TimeZone) -> String {
-        dateFormatter(timeZone: timeZone).string(from: date)
     }
 
     private static func dateFormatter(timeZone: TimeZone) -> DateFormatter {

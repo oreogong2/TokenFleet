@@ -7,6 +7,7 @@ final class AppState: ObservableObject {
     @Published private(set) var snapshot: UsageSnapshot = .empty
     private(set) var historyPricing = HistoryPricingIndex()
     private var initialSnapshotTask: Task<Void, Never>?
+    private var pendingForegroundRefresh = false
     @Published private(set) var settings: TokenStepSettings = .defaults
     @Published private(set) var isRefreshing = false
     @Published private(set) var autostartEnabled = false
@@ -44,6 +45,7 @@ final class AppState: ObservableObject {
     private var teamSyncTimer: Timer?
     private var initialUsageRefreshTask: Task<Void, Never>?
     private var teamSyncStateLoadTask: Task<Void, Never>?
+    private var pendingInitialRankRefresh = false
     private var foregroundRefreshSurfaces = Set<String>()
     private var pendingRefreshAfterCurrent = false
     private var pendingForcedRefresh = false
@@ -94,11 +96,10 @@ final class AppState: ObservableObject {
         fixedCommunityServerOrigin = communityServerOrigin
         loadSettings()
         startSnapshotLoad()
-        loadInitialTeamSyncState()
+        loadInitialTeamSyncState() // Schedules the sync timer after loading the enrollment.
         scheduleInitialUsageRefresh()
         applyDefaultAutostartIfNeeded()
         configureTimer()
-        configureTeamSyncTimer()
         refreshCodexQuota()
         scheduleDeferredUpdateCheck()
     }
@@ -297,14 +298,24 @@ final class AppState: ObservableObject {
         teamSyncStateLoadTask?.cancel()
         teamSyncStateLoadTask = Task {
             guard !Task.isCancelled else { return }
-            let loadedState = await TeamSyncService.live.loadState()
+            // Constructing the live service checks the signature and Keychain.
+            // Keep this work off the main actor, including its first initialization.
+            let loadedState = await Task.detached(priority: .utility) {
+                await TeamSyncService.live.loadState()
+            }.value
             guard !Task.isCancelled else { return }
+            teamSyncStateLoadTask = nil
+            guard !isTeamSyncing, teamSyncState == nil else { return }
             teamSyncState = loadedState
             if teamSyncState?.isEnrolled != true {
                 communityRank = nil
                 additionalDeviceCode = nil
             }
             configureTeamSyncTimer()
+            if pendingInitialRankRefresh {
+                pendingInitialRankRefresh = false
+                refreshCommunityRank()
+            }
         }
     }
 
@@ -340,6 +351,10 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.applyCachedUsage(cached)
             self.initialSnapshotTask = nil
+            if self.pendingForegroundRefresh {
+                self.pendingForegroundRefresh = false
+                self.refreshForForeground()
+            }
         }
     }
 
@@ -436,11 +451,9 @@ final class AppState: ObservableObject {
     }
 
     func refreshForForeground(now: Date = Date()) {
-        if let initialSnapshotTask {
-            Task { [weak self] in
-                await initialSnapshotTask.value
-                self?.refreshForForeground()
-            }
+        if initialSnapshotTask != nil {
+            // Multiple surfaces can appear while the same snapshot is loading.
+            pendingForegroundRefresh = true
             return
         }
         let snapshotDate = UsageSnapshotRefreshPolicy.generatedDate(snapshot.generatedAt)
@@ -470,9 +483,10 @@ final class AppState: ObservableObject {
 
     func refreshCodexQuota(force: Bool = false, now: Date = Date()) {
         guard settings.showCodexQuota else {
-            codexQuota = .unavailable
-            claudeQuota = .unavailable
-            isRefreshingCodexQuota = false
+            // @Published invalidates every observing view even on an equal assignment.
+            if codexQuota != .unavailable { codexQuota = .unavailable }
+            if claudeQuota != .unavailable { claudeQuota = .unavailable }
+            if isRefreshingCodexQuota { isRefreshingCodexQuota = false }
             return
         }
         guard !isRefreshingCodexQuota else { return }
@@ -812,14 +826,18 @@ final class AppState: ObservableObject {
     }
 
     func refreshCommunityRank(force: Bool = false, now: Date = Date()) {
+        if teamSyncStateLoadTask != nil, teamSyncState == nil {
+            // A window can open before enrollment is known. Do not leave the rank
+            // blank until the next foreground timer in that case.
+            pendingInitialRankRefresh = true
+            return
+        }
         refreshCommunityLeaderboard(force: force, now: now)
-        guard let fixedCommunityServerOrigin,
-              TeamSyncCredentialStorageAvailability.isAvailable,
-              isCommunitySyncEnrollmentCompatible
-        else {
-            communityRank = nil
-            communityRankError = nil
-            isRefreshingCommunityRank = false
+        guard let fixedCommunityServerOrigin, isCommunitySyncEnrollmentCompatible,
+              let device = teamSyncState?.devicePublicID else {
+            if communityRank != nil { communityRank = nil }
+            if communityRankError != nil { communityRankError = nil }
+            if isRefreshingCommunityRank { isRefreshingCommunityRank = false }
             return
         }
         guard !isRefreshingCommunityRank else { return }
@@ -831,16 +849,27 @@ final class AppState: ObservableObject {
            ) {
             return
         }
-        lastCommunityRankRefreshAttemptAt = now
         isRefreshingCommunityRank = true
         Task {
             defer { isRefreshingCommunityRank = false }
+            // Check only when a rank request is due. Recheck the enrollment after
+            // the asynchronous wait, before starting the authenticated operation.
+            let available = await Task.detached(priority: .utility) {
+                TeamSyncCredentialStorageAvailability.isAvailable
+            }.value
+            guard teamSyncState?.devicePublicID == device else { return }
+            guard available, isCommunitySyncEnrollmentCompatible else {
+                if communityRank != nil { communityRank = nil }
+                if communityRankError != nil { communityRankError = nil }
+                return
+            }
+            lastCommunityRankRefreshAttemptAt = now
             do {
                 let rank = try await TeamSyncService.live.fetchCommunityRank(
                     serverURL: fixedCommunityServerOrigin.absoluteString,
                     now: now
                 )
-                guard isCommunitySyncEnrollmentCompatible else { return }
+                guard isCommunitySyncEnrollmentCompatible, teamSyncState?.devicePublicID == device else { return }
                 communityRank = rank
                 communityRankError = nil
             } catch let error as TeamSyncProtocolError
@@ -863,9 +892,9 @@ final class AppState: ObservableObject {
         guard let fixedCommunityServerOrigin,
               isCommunitySyncEnrollmentCompatible
         else {
-            communityLeaderboard = nil
-            communityLeaderboardError = nil
-            isRefreshingCommunityLeaderboard = false
+            if communityLeaderboard != nil { communityLeaderboard = nil }
+            if communityLeaderboardError != nil { communityLeaderboardError = nil }
+            if isRefreshingCommunityLeaderboard { isRefreshingCommunityLeaderboard = false }
             return
         }
         guard !isRefreshingCommunityLeaderboard else { return }
@@ -933,6 +962,7 @@ final class AppState: ObservableObject {
         precondition(rank.isValid, "Community render fixture rank is invalid")
         precondition(leaderboard.isValid, "Community render fixture leaderboard is invalid")
         teamSyncStateLoadTask?.cancel()
+        teamSyncStateLoadTask = nil
 
         teamSyncState = TeamSyncPersistentState(
             serverURL: fixedCommunityServerOrigin.absoluteString,
@@ -1123,11 +1153,11 @@ final class AppState: ObservableObject {
         teamSyncTimer = nil
         guard settings.teamSyncEnabled,
               fixedCommunityServerOrigin != nil,
-              TeamSyncCredentialStorageAvailability.isAvailable,
               let state = teamSyncState,
               state.isEnrolled,
               isCommunitySyncEnrollmentCompatible,
-              !state.automaticRetryStopped
+              !state.automaticRetryStopped,
+              TeamSyncCredentialStorageAvailability.isAvailable
         else {
             return
         }

@@ -14,6 +14,7 @@ struct TodayView: View {
 
     private var hero: some View {
         let lap = appState.todayLap
+        let streak = appState.activeStreak
         return TokenCard {
             HStack(alignment: .center, spacing: 22) {
                 TokenFleetGoalDial(
@@ -61,8 +62,8 @@ struct TodayView: View {
                         TodayHeroMetric(
                             label: L("连续活跃"),
                             value: localizedStreakDays(
-                                days: appState.activeStreak.days,
-                                isLowerBound: appState.activeStreak.isLowerBound
+                                days: streak.days,
+                                isLowerBound: streak.isLowerBound
                             )
                         )
                         TodayHeroMetric(label: L("社群排名"), value: communityRankValue)

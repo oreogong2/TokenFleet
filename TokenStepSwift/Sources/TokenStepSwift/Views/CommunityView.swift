@@ -196,9 +196,10 @@ struct CommunityView: View {
         let exceeded = appState.communityRank?.exceededPercentage.map { LFormat("超过 %d%% 参榜用户", $0) }
         let tool = currentUserEntry?.primaryTool ?? appState.communityRank?.primaryTool
         var parts = [String]()
+        let streak = appState.activeStreak
         if let exceeded { parts.append(exceeded) }
         if let tool { parts.append(LFormat("主力工具 %@", tool)) }
-        parts.append(localizedStreakDescription(days: appState.activeStreak.days, isLowerBound: appState.activeStreak.isLowerBound))
+        parts.append(localizedStreakDescription(days: streak.days, isLowerBound: streak.isLowerBound))
         return parts.joined(separator: " · ")
     }
 

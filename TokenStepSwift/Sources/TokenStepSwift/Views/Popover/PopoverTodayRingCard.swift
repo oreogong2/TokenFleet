@@ -13,6 +13,7 @@ struct PopoverTodayRingCard: View {
 
     private var hero: some View {
         let lap = appState.todayLap
+        let streak = appState.activeStreak
         return HStack(alignment: .center, spacing: 20) {
             TokenFleetGoalDial(
                 tokens: appState.today.totalTokens,
@@ -49,8 +50,8 @@ struct PopoverTodayRingCard: View {
                     PopoverMetric(
                         label: L("连续活跃"),
                         value: localizedStreakDays(
-                            days: appState.activeStreak.days,
-                            isLowerBound: appState.activeStreak.isLowerBound
+                            days: streak.days,
+                            isLowerBound: streak.isLowerBound
                         )
                     )
                     PopoverMetric(label: L("社群排名"), value: communityRankValue, emphasized: true)

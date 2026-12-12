@@ -54,7 +54,6 @@ enum AppSection: String, CaseIterable, Identifiable {
 
 struct MainWindowView: View {
     @EnvironmentObject private var appState: AppState
-    @Environment(\.isScreenshotRendering) private var isScreenshotRendering
     @ObservedObject var navigation: MainWindowNavigation
     @StateObject private var historyPresentation = HistoryPresentationState()
 
@@ -69,11 +68,6 @@ struct MainWindowView: View {
                 .id(appState.appearanceID)
         }
         .background(TokenStepBackdrop().id(appState.appearanceID))
-        .onAppear {
-            if !isScreenshotRendering {
-                appState.refreshForForeground()
-            }
-        }
     }
 
     private var sidebar: some View {

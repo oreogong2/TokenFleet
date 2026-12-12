@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 #if TOKENFLEET_IMPORT_APP_MODULE
+import Combine
 @testable import TokenStepSwift
 #endif
 
@@ -194,6 +195,41 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(state.snapshotForSync == nil, "temporary startup value exposed for sync")
         await state.waitForInitialSnapshot()
         try expect(state.snapshotForSync?.totals.tokens == 10, "loaded cache did not become available for sync")
+        let generated = Date(timeIntervalSince1970: 1_700_000_000) // Before the fixture; no collection.
+        var changes = 0
+        let observed = state.objectWillChange.sink { changes += 1 }
+        defer { observed.cancel() }
+        for _ in 0..<10 { state.refreshForForeground(now: generated) }
+        try expect(!state.isRefreshing && changes == 0, "unchanged foreground refresh invalidated the window")
+
+        let quota = CodexQuotaSnapshot(
+            fetchedAt: generated,
+            fiveHour: CodexQuotaWindow(kind: .fiveHour, usedPercent: 10, resetsAt: nil),
+            sevenDay: nil
+        )
+        state.applyQuotaRenderFixture(codex: quota, claude: quota)
+        state.refreshForForeground(now: generated)
+        try expect(!state.hasAnyQuota, "disabled quota retained stale readings")
+        let resetChanges = changes
+        state.refreshForForeground(now: generated)
+        try expect(changes == resetChanges, "cleared quota kept publishing changes")
+
+        // The same formatter must work across a daylight-saving boundary and
+        // it must not carry a previous calculation's time zone into a new one.
+        let rows = ["2026-03-07", "2026-03-08", "2026-03-09"].map {
+            DailyUsage(date: $0, tools: ["Codex": 1], totalTokens: 1, cost: 0)
+        }
+        let now = ISO8601DateFormatter().date(from: "2026-03-09T01:00:00Z")!
+        let west = TimeZone(identifier: "America/Los_Angeles")!
+        let east = TimeZone(identifier: "Asia/Shanghai")!
+        let local = UsageStreakCalculator.current(rows: rows, historyDays: 3, now: now, timeZone: east)
+        let prior = UsageStreakCalculator.current(rows: rows, historyDays: 3, now: now, timeZone: west)
+        let historical = UsageStreakCalculator.measurement(endingOn: "2026-03-09", rows: rows, timeZone: west)
+        try expect(local.days == 3 && local.isLowerBound && local.endingDate == "2026-03-09",
+                   "wrong day or truncation at the window boundary")
+        try expect(prior.days == 2 && !prior.isLowerBound && prior.endingDate == "2026-03-08",
+                   "time zone leaked into the current streak")
+        try expect(historical.days == 3, "spring daylight saving time lost an active day")
     }
     #endif
 
