@@ -32,8 +32,9 @@ issues a separate one-time code for every device.
   logged in plaintext and is not put in Windows roaming settings.
 - A Task Scheduler job every six hours, plus `status`, `preview`, `sync`,
   `open-rank`, and `uninstall` commands.
-- Sixteen automatically discovered experimental Agent sources behind one switch
-  that defaults on and can be disabled from the local dashboard or with
+- Twenty-one experimental sources share one switch, including Gemini CLI,
+  MiMo Code, MiniMax Code, Roo Code and the legacy Kilo Code extension. The switch
+  defaults on and can be disabled from the local dashboard or with
   `tokenfleet experimental disable`. Never-configured installs adopt the new
   default; an explicit prior choice is preserved. Automatic experimental history
   is capped at 180 days.

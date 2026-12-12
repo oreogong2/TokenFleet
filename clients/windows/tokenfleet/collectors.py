@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import uuid
 import csv
@@ -9,6 +10,7 @@ import hashlib
 import io
 import math
 import unicodedata
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +32,9 @@ from .constants import (
 from .protocol import ProtocolError, validate_bucket
 
 SHANGHAI = timezone(timedelta(hours=8), name=ACCOUNTING_TIMEZONE)
+_IDES = ("Code", "Code - Insiders", "Cursor", "CodeBuddy", "Windsurf", "VSCodium", "Trae", "Trae CN")
+_ANTIGRAVITY_APPS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp")
+_TASK_EXTENSIONS = {"Roo Code": "rooveterinaryinc.roo-cline", "Kilo Code": "kilocode.kilo-code"}
 
 SWITCHED_EXPERIMENTAL_SOURCE_NAMES = (
     "Hermes Agent",
@@ -40,6 +45,10 @@ SWITCHED_EXPERIMENTAL_SOURCE_NAMES = (
     "OpenCode",
     "Grok",
     "Qwen Code",
+    "Gemini CLI",
+    "MiMo Code",
+    "MiniMax Code",
+    *_TASK_EXTENSIONS,
     "Cline",
     "Copilot CLI",
     "Copilot OTel",
@@ -55,6 +64,19 @@ EXPERIMENTAL_SOURCE_NAMES = (
     *SWITCHED_EXPERIMENTAL_SOURCE_NAMES,
     "Cursor",
 )
+
+
+def _additional_paths(home: Path, appdata: Path) -> dict[str, list[Path]]:
+    return {
+        "Qoder": [home / name / "projects" for name in (".qoder", ".qoder-cn")],
+        "Kimi": [home / ".kimi-code" / "sessions", home / ".kimi" / "sessions",
+                 appdata / "kimi-desktop/daimon-share/daimon/runtime/kimi-code/home" / "sessions"],
+        "Gemini CLI": [home / ".gemini/tmp"],
+        "MiMo Code": [home / ".local/share/mimocode/mimocode.db", home / ".mimocode_home/data/mimocode.db"],
+        "MiniMax Code": [home / ".minimax/v2/sqlite/runtime-state.sqlite"],
+        **{tool: [appdata / ide / "User/globalStorage" / ext / "tasks" for ide in _IDES]
+           for tool, ext in _TASK_EXTENSIONS.items()},
+    }
 
 
 def experimental_scan_paths(home: Path) -> dict[str, list[str]]:
@@ -77,10 +99,9 @@ def experimental_scan_paths(home: Path) -> dict[str, list[str]]:
     qwen = _environment_path("QWEN_RUNTIME_DIR") or _environment_path("QWEN_HOME") or home / ".qwen"
     opencode = _environment_path("OPENCODE_DATA_DIR") or localappdata / "opencode"
     cursor_archive = localappdata / "TokenFleet" / "data" / "cursor-usage.json"
-    ide_names = ("Code", "Code - Insiders", "Cursor", "CodeBuddy", "Windsurf", "VSCodium", "Trae", "Trae CN")
     cline_legacy = [
         appdata / ide / "User" / "globalStorage" / extension
-        for ide in ide_names
+        for ide in _IDES
         for extension in ("saoudrizwan.claude-dev", "cline.cline")
     ]
     all_paths = {
@@ -91,8 +112,7 @@ def experimental_scan_paths(home: Path) -> dict[str, list[str]]:
             os.fspath(appdata / "WorkBuddyExtension"),
         ],
         "CodeBuddy": [os.fspath(home / ".codebuddy" / "projects"), os.fspath(home / ".codebuddy" / "sessions")],
-        "Qoder": [os.fspath(home / ".qoder" / "projects")],
-        "Kimi": [os.fspath(home / ".kimi-code" / "sessions")],
+        **{tool: [os.fspath(p) for p in roots] for tool, roots in _additional_paths(home, appdata).items()},
         "OpenCode": list(
             dict.fromkeys(
                 (
@@ -112,7 +132,8 @@ def experimental_scan_paths(home: Path) -> dict[str, list[str]]:
             os.fspath(localappdata / "GitHub Copilot" / "otel"),
             os.fspath(appdata / "GitHub Copilot" / "otel"),
         ],
-        "Antigravity": [os.fspath(home / ".gemini" / name / "brain") for name in ("antigravity", "antigravity-cli", "antigravity-ide")],
+        "Antigravity": [os.fspath(home / ".gemini" / name / subdir)
+                        for name in _ANTIGRAVITY_APPS for subdir in ("brain", "conversations")],
         "Droid": [os.fspath(home / ".factory" / "projects")],
         "dsh": [os.fspath(dsh_home / "sessions")],
         "Pi": [os.fspath(pi_root)],
@@ -366,15 +387,16 @@ def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], l
             return []
 
     local_data = location(os.environ.get("LOCALAPPDATA")) or home / "AppData" / "Local"
-    desktop_roots = [roaming / "Claude" / "local-agent-mode-sessions"]
+    desktop_bases = [roaming]
     packages = local_data / "Packages"
     if local(packages) and packages.is_dir():
         try:
-            desktop_roots.extend(p / "LocalCache/Roaming/Claude/local-agent-mode-sessions"
-                                 for p in sorted(packages.glob("Claude_*"))[:16])
+            desktop_bases.extend(p / "LocalCache/Roaming" for p in sorted(packages.glob("Claude_*"))[:16])
         except OSError:
             pass
     remaining = 512
+    desktop_roots = (base / app / folder for base in desktop_bases for app in ("Claude", "Claude-3p")
+                     for folder in ("local-agent-mode-sessions", "claude-code-sessions"))
     for desktop in desktop_roots:
         for account in children(desktop, 32):
             for org in children(account, 32):
@@ -465,9 +487,12 @@ def collect_usage(
             ),
             (
                 "Qoder",
-                _collect_claude_shaped("Qoder", paths["qoder"], source_cutoff),
+                _collect_claude_shaped("Qoder", paths["Qoder"], source_cutoff),
             ),
-            ("Kimi", _collect_kimi(paths["kimi"], source_cutoff)),
+            ("Kimi", _collect_kimi(paths["Kimi"], source_cutoff)),
+            ("Gemini CLI", _collect_gemini_cli(paths["Gemini CLI"][0], source_cutoff)),
+            *((name, _collect_ledger(name, paths[name])) for name in ("MiMo Code", "MiniMax Code")),
+            *((name, _collect_cline_usage(paths[name], source_cutoff, name)) for name in _TASK_EXTENSIONS),
             ("OpenCode", _collect_opencode(paths["opencode"])),
             ("Grok", _collect_grok(paths["grok"], source_cutoff)),
             ("Qwen Code", _collect_qwen(paths["qwen"], source_cutoff)),
@@ -488,17 +513,7 @@ def collect_usage(
         for name, source_result in (
             ("Copilot CLI", copilot_store),
             ("Copilot OTel", copilot_otel),
-            (
-                "Antigravity",
-                _collect_result_usage_jsonl(
-                    "Antigravity",
-                    paths["antigravity"],
-                    source_cutoff,
-                    accepted_names={"transcript.jsonl"},
-                    usage_keys=("usage", "usageMetadata"),
-                    input_includes_cached=True,
-                ),
-            ),
+            ("Antigravity", _collect_antigravity(paths["antigravity"], source_cutoff)),
             (
                 "Droid",
                 _collect_result_usage_jsonl(
@@ -1436,20 +1451,10 @@ def _resolved_experimental_paths(
     if cline_data is None:
         cline_home = _environment_path("CLINE_DIR")
         cline_data = cline_home / "data" if cline_home else home / ".cline" / "data"
-    ide_names = (
-        "Code",
-        "Code - Insiders",
-        "Cursor",
-        "CodeBuddy",
-        "Windsurf",
-        "VSCodium",
-        "Trae",
-        "Trae CN",
-    )
     cline_roots = [cline_data]
     cline_roots.extend(
         appdata / ide / "User" / "globalStorage" / extension
-        for ide in ide_names
+        for ide in _IDES
         for extension in ("saoudrizwan.claude-dev", "cline.cline")
     )
     copilot_home = _environment_path("COPILOT_HOME") or home / ".copilot"
@@ -1484,6 +1489,7 @@ def _resolved_experimental_paths(
         or _environment_path("QWEN_HOME")
         or home / ".qwen"
     )
+    resolved_home = home.resolve()
     opencode_roots = [
         _environment_path("OPENCODE_DATA_DIR") or localappdata / "opencode",
         home / ".local" / "share" / "opencode",
@@ -1493,8 +1499,7 @@ def _resolved_experimental_paths(
         "hermes": home / ".hermes" / "state.db",
         "workbuddy": [home / ".workbuddy" / "projects", appdata / "WorkBuddyExtension"],
         "codebuddy": [home / ".codebuddy" / "projects", home / ".codebuddy" / "sessions"],
-        "qoder": [home / ".qoder" / "projects"],
-        "kimi": home / ".kimi-code",
+        **_additional_paths(resolved_home, appdata.resolve()),
         "opencode": opencode_roots,
         "grok": grok,
         "qwen": qwen,
@@ -1502,7 +1507,7 @@ def _resolved_experimental_paths(
         "cline": cline_roots,
         "copilot_store": copilot_home / "session-store.db",
         "copilot_otel": otel_roots,
-        "antigravity": [home / ".gemini" / name / "brain" for name in ("antigravity", "antigravity-cli", "antigravity-ide")],
+        "antigravity": [resolved_home / ".gemini" / name / "brain" for name in _ANTIGRAVITY_APPS],
         "droid": [home / ".factory" / "projects"],
         "dsh": dsh_home / "sessions",
         "pi": pi_root,
@@ -1956,10 +1961,161 @@ def _kimi_usage(raw: dict[str, Any]) -> UsageCounts | None:
     )
 
 
-def _collect_kimi(root: Path, cutoff: datetime) -> _SourceResult:
-    if not root.exists():
+def _local_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.absolute() == path.resolve(strict=True)
+    except (RuntimeError, OSError):
+        return False
+
+
+def _valid_numbers(*values: Any) -> bool:
+    return all(type(value) is int and 0 <= value <= MAX_TOKEN_VALUE for value in values)
+
+
+def _gemini_messages(path: Path) -> Iterable[tuple[str, str, dict[str, Any]]]:
+    # A JSONL file can append the same message with its final counters. Keep only
+    # accounting fields, so even a partial message update never stores chat text.
+    session = None
+    by_id: dict[str, dict[str, Any]] = {}
+    if path.suffix == ".json":
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(16 * 1024 * 1024 + 1)
+            if len(data) > 16 * 1024 * 1024:
+                return
+            obj = json.loads(data)
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(obj, dict) or not isinstance(obj.get("messages"), list):
+            return
+        session = obj.get("sessionId")
+        packets = obj["messages"]
+    else:
+        packets = _json_lines(path, matching_any=(b'"sessionId"', b'"id"'))
+    for packet in packets:
+        if not isinstance(packet, dict):
+            continue
+        if "sessionId" in packet and "id" not in packet:
+            if session is not None and session != packet["sessionId"]:
+                return
+            session = packet["sessionId"]
+            continue
+        key = packet.get("id")
+        if not isinstance(key, str) or not key.strip():
+            continue
+        if packet.get("type") != "gemini" and key not in by_id:
+            continue
+        by_id.setdefault(key, {}).update({k: packet[k] for k in ("type", "model", "tokens", "timestamp") if k in packet})
+    if isinstance(session, str) and session.strip():
+        for key, message in by_id.items():
+            if message.get("type") == "gemini":
+                yield session, key, message
+
+
+def _collect_gemini_cli(root: Path, cutoff: datetime) -> _SourceResult:
+    if not root.is_dir():
         return _SourceResult([], "missing")
-    files = [path for path in _jsonl_files(root / "sessions", cutoff) if path.name == "wire.jsonl"]
+    files: list[Path] = []
+    try:
+        for path in root.glob("*/chats/session-*.json*"):
+            if path.suffix not in (".json", ".jsonl") or not _local_file(path):
+                continue
+            if path.stat().st_mtime >= cutoff.timestamp():
+                files.append(path)
+    except OSError:
+        return _SourceResult([], "query_failed")
+    unique: dict[tuple[str, str], UsageRecord] = {}
+    skipped = 0
+    for path in sorted(files, key=lambda p: (p.suffix, str(p))):
+        for session, mid, msg in _gemini_messages(path):
+            tokens = msg.get("tokens")
+            if not isinstance(tokens, dict):
+                continue
+            timestamp = _parse_time(msg.get("timestamp"))
+            model = _model(msg.get("model"))
+            inp, out = tokens.get("input"), tokens.get("output")
+            hit, thoughts = tokens.get("cached", 0), tokens.get("thoughts", 0)
+            tool, total = tokens.get("tool", 0), tokens.get("total")
+            if (timestamp is None or model == "unknown" or not _valid_numbers(inp, out, hit, thoughts, tool, total)
+                    or not total or hit > inp or total != inp + out + thoughts + tool):
+                skipped += 1
+                continue
+            counts = _canonical_counts(raw_input=inp + tool, output=out + thoughts, cache_read=hit,
+                                       reasoning=thoughts, input_includes_cached=True)
+            if counts is not None:
+                unique[session, mid] = UsageRecord(_day(timestamp) or "", "Gemini CLI", model, counts,
+                                                  timestamp, mid, session, os.fspath(path))
+    records = list(unique.values())
+    return _SourceResult(records, _source_status(True, len(files), records), len(files), skipped)
+
+
+def _ledger_query(connection: sqlite3.Connection, tool: str) -> str:
+    if tool == "MiMo Code":
+        return """SELECT id AS request_id, session_id,
+       coalesce(json_extract(data,'$.time.completed'),json_extract(data,'$.time.created')) AS ts,
+       json_extract(data,'$.modelID') AS model, json_extract(data,'$.tokens.input') AS inp,
+       json_extract(data,'$.tokens.output') AS outp, json_extract(data,'$.tokens.reasoning') AS thoughts,
+       json_extract(data,'$.tokens.cache.read') AS hit, json_extract(data,'$.tokens.cache.write') AS written,
+       json_extract(data,'$.tokens.total') AS reported
+FROM message WHERE json_valid(data) AND json_extract(data,'$.role')='assistant'
+  AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
+  AND coalesce(json_type(data,'$.tokens.cache.read'),'integer')='integer'
+  AND coalesce(json_type(data,'$.tokens.cache.write'),'integer')='integer'
+  AND coalesce(json_type(data,'$.tokens.reasoning'),'integer')='integer'"""
+    columns = {r[1] for r in connection.execute("PRAGMA table_info('local_runtime_token_usage')")}
+    total = "CASE WHEN json_valid(raw) THEN json_extract(raw,'$.totalTokens') END" if "raw" in columns else "NULL"
+    return """SELECT {id} AS request_id, session_id, ts, {model} AS model, input_tokens AS inp, output_tokens AS outp,
+       {reasoning} AS thoughts, cache_read_tokens AS hit, cache_write_tokens AS written, {total} AS reported
+FROM local_runtime_token_usage ORDER BY ts, request_id""".format(
+        id="coalesce(nullif(msg_id,''),id)" if "msg_id" in columns else "id",
+        model="model" if "model" in columns else "NULL",
+        reasoning="reasoning_tokens" if "reasoning_tokens" in columns else "0", total=total)
+
+
+def _collect_ledger(tool: str, candidates: list[Path]) -> _SourceResult:
+    files = [p for p in candidates if _local_file(p)]
+    unique: dict[str, UsageRecord] = {}
+    failed = skipped = 0
+    incomplete: set[tuple[str, str, str]] = set()
+    for path in files:
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+                db.execute("PRAGMA query_only = ON")
+                db.execute("PRAGMA trusted_schema = OFF")
+                for mid, session, ts, model, inp, out, thought, hit, written, total in db.execute(_ledger_query(db, tool)):
+                    timestamp = _temporal(ts)
+                    if timestamp is None or not _nonempty(mid) or not _nonempty(session):
+                        skipped += 1
+                        continue
+                    if tool == "MiMo Code":
+                        hit, written, thought = (0 if n is None else n for n in (hit, written, thought))
+                    if not _valid_numbers(inp, out, thought, hit, written) or (total is not None and not _valid_numbers(total)):
+                        skipped += 1
+                        _mark_incomplete_bucket(incomplete, timestamp, tool, model)
+                        continue
+                    # Some ledgers already include thinking in output. Trust a
+                    # supplied total only when it reconciles exactly with one variant.
+                    base = inp + out + hit + written
+                    if total == base + thought or (total is None and tool == "MiMo Code"):
+                        out += thought
+                    counts = _canonical_counts(raw_input=inp, output=out, cache_read=hit, cache_write=written,
+                                               reasoning=thought, input_includes_cached=False)
+                    if not counts or not 0 < counts.total <= MAX_TOKEN_VALUE or (total is not None and counts.total != total):
+                        skipped += 1
+                        _mark_incomplete_bucket(incomplete, timestamp, tool, model)
+                        continue
+                    key = str(mid)
+                    if key not in unique:
+                        unique[key] = UsageRecord(_day(timestamp) or "", tool, _model(model), counts,
+                                                  timestamp, key, str(session), os.fspath(path))
+        except (OSError, sqlite3.Error):
+            failed += 1
+    records = list(unique.values())
+    status = "query_failed" if failed and not records else _source_status(bool(files), len(files), records)
+    return _SourceResult(records, status, len(files), skipped, incomplete)
+
+
+def _kimi_default_model(root: Path) -> str:
     fallback_model = "kimi-for-coding"
     try:
         for line in (root / "config.toml").read_text(encoding="utf-8").splitlines():
@@ -1969,12 +2125,24 @@ def _collect_kimi(root: Path, cutoff: datetime) -> _SourceResult:
                 break
     except (OSError, UnicodeError):
         pass
+    return fallback_model
+
+
+def _collect_kimi(roots: list[Path], cutoff: datetime) -> _SourceResult:
+    files: dict[Path, str] = {}
+    for sessions in roots:
+        fallback = None
+        for path in _jsonl_files(sessions, cutoff):
+            if path.name == "wire.jsonl" and _local_file(path):
+                fallback = fallback or _kimi_default_model(sessions.parent)
+                files[path] = fallback
+    if not files and not any(p.parent.is_dir() for p in roots):
+        return _SourceResult([], "missing")
     records: list[UsageRecord] = []
     seen: set[str] = set()
     skipped = 0
     incomplete: set[tuple[str, str, str]] = set()
-    for path in files:
-        file_model = fallback_model
+    for path, file_model in files.items():
         for line_number, obj in enumerate(_json_lines(path, matching_any=(b'"config.update"', b'"step.end"')), start=1):
             if obj.get("type") == "config.update":
                 alias = _nonempty(obj.get("modelAlias"))
@@ -2495,8 +2663,18 @@ def _cline_files(roots: list[Path], cutoff: datetime) -> list[Path]:
     return sorted(files, key=lambda path: os.fspath(path).casefold())
 
 
-def _collect_cline_usage(roots: list[Path], cutoff: datetime) -> _SourceResult:
-    files = _cline_files(roots, cutoff)
+def _collect_cline_usage(roots: list[Path], cutoff: datetime, tool: str = "Cline") -> _SourceResult:
+    if tool in _TASK_EXTENSIONS:
+        files = []
+        for root in roots:
+            try:
+                files.extend(f for f in root.glob("*/ui_messages.json")
+                             if _local_file(f) and f.stat().st_mtime >= cutoff.timestamp())
+            except OSError:
+                continue
+        files.sort()
+    else:
+        files = _cline_files(roots, cutoff)
     discovered = any(root.exists() for root in roots)
     records: list[UsageRecord] = []
     seen: set[str] = set()
@@ -2545,10 +2723,10 @@ def _collect_cline_usage(roots: list[Path], cutoff: datetime) -> _SourceResult:
                 input_includes_cached=True,
             )
             if counts and counts.total > 0:
-                records.append(UsageRecord(_day(timestamp) or "", "Cline", _model(model), counts, timestamp, identity, session_id, os.fspath(path), data_source="cline_messages_v1"))
+                records.append(UsageRecord(_day(timestamp) or "", tool, _model(model), counts, timestamp, identity, session_id, os.fspath(path), data_source="cline_messages_v1"))
             elif counts is None:
                 skipped += 1
-                _mark_incomplete_bucket(incomplete, timestamp, "Cline", model)
+                _mark_incomplete_bucket(incomplete, timestamp, tool, model)
     for path in files:
         if path.name != "ui_messages.json":
             continue
@@ -2585,6 +2763,12 @@ def _collect_cline_usage(roots: list[Path], cutoff: datetime) -> _SourceResult:
                         if isinstance(finished, dict):
                             payload.update(finished)
                         break
+            if tool in _TASK_EXTENSIONS and (
+                message["say"] != "api_req_started" or not _valid_numbers(
+                    payload.get("tokensIn"), payload.get("tokensOut"),
+                    payload.get("cacheReads", 0), payload.get("cacheWrites", 0))
+            ):
+                continue
             timestamp = _temporal(message.get("ts"))
             counts = _canonical_counts(
                 raw_input=_nonnegative_integer(payload.get("tokensIn")),
@@ -2599,7 +2783,7 @@ def _collect_cline_usage(roots: list[Path], cutoff: datetime) -> _SourceResult:
                     _mark_incomplete_bucket(
                         incomplete,
                         timestamp,
-                        "Cline",
+                        tool,
                         _first_string(payload.get("model"), payload.get("modelId")),
                     )
                 continue
@@ -2610,7 +2794,7 @@ def _collect_cline_usage(roots: list[Path], cutoff: datetime) -> _SourceResult:
             records.append(
                 UsageRecord(
                     _day(timestamp) or "",
-                    "Cline",
+                    tool,
                     _model(_first_string(payload.get("model"), payload.get("modelId"))),
                     counts,
                     timestamp,
@@ -2878,6 +3062,132 @@ def _prefer_copilot_session_store(store: _SourceResult, otel: _SourceResult) -> 
         otel.skipped += removed
         if not retained:
             otel.status = "deduped_by_session_store"
+
+
+def _generation_fields(data: bytes, keep: set[int]) -> dict[int, Any]:
+    """Read a bounded set of singular protobuf fields without decoding chat text."""
+    pos = 0
+    fields: dict[int, Any] = {}
+
+    def number() -> int:
+        nonlocal pos
+        result = 0
+        for shift in range(0, 64, 7):
+            if pos >= len(data):
+                raise ValueError("truncated field")
+            byte = data[pos]
+            pos += 1
+            if shift == 63 and byte > 1:
+                raise ValueError("oversized field")
+            result |= (byte & 127) << shift
+            if byte < 128:
+                return result
+        raise ValueError("invalid integer")
+
+    if not isinstance(data, bytes):
+        raise ValueError("invalid metadata")
+    while pos < len(data):
+        field, wire = divmod(number(), 8)
+        if not 0 < field < 1 << 29 or field in fields:
+            raise ValueError("invalid or repeated single field")
+        if wire == 0:
+            value = number()
+        elif wire in (1, 2, 5):
+            size = number() if wire == 2 else (8 if wire == 1 else 4)
+            if pos + size > len(data) or (field in keep and wire != 2):
+                raise ValueError("invalid block")
+            value = data[pos:pos + size] if field in keep else None
+            pos += size
+        else:
+            raise ValueError("unsupported wire type")
+        if field in keep:
+            fields[field] = value
+    return fields
+
+
+def _generation_record(path: Path, index: int, data: bytes) -> UsageRecord | None:
+    try:
+        chat = _generation_fields(_generation_fields(data, {1})[1], {4, 9, 19})
+        values = _generation_fields(chat[4], {2, 3, 4, 5, 9, 10, 11})
+        model = chat[19].decode("ascii")
+        if len(model) > 128 or not re.fullmatch(
+            r"(?:gemini|claude|gpt|claude-(?:opus|sonnet|haiku))-[0-9][A-Za-z0-9._-]*", model
+        ):
+            return None
+        stamp = _generation_fields(chat[9], {4})[4]
+        if type(stamp) is int:
+            timestamp = _parse_epoch_time(stamp)
+        elif b"T" in stamp and stamp[:1].isdigit():
+            timestamp = _parse_time(stamp.decode("ascii"))
+        else:
+            time = _generation_fields(stamp, {1, 2})
+            if not _valid_numbers(time[1], time.get(2, 0)) or time.get(2, 0) >= 1_000_000_000:
+                return None
+            timestamp = _parse_epoch_time(time[1])
+        if timestamp is None or timestamp.year < 2024:
+            return None
+        inp, out, write, hit, thought, response = (values.get(n, 0) for n in (2, 3, 4, 5, 9, 10))
+        if not _valid_numbers(inp, out, write, hit, thought, response):
+            return None
+        if 3 not in values:
+            out = thought + response
+        elif 10 in values and out != thought + response:
+            return None
+        counts = _canonical_counts(raw_input=inp, output=out, cache_read=hit, cache_write=write,
+                                   reasoning=thought, input_includes_cached=False)
+        if not counts or counts.total > MAX_TOKEN_VALUE or not (inp or out):
+            return None
+        response_id = values.get(11, b"")
+        key = "res:" + response_id.hex() if isinstance(response_id, bytes) and 0 < len(response_id) <= 256 else f"idx:{index}"
+        return UsageRecord(_day(timestamp) or "", "Antigravity", model, counts, timestamp,
+                           key, path.stem, os.fspath(path), data_source="generation_metadata")
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def _collect_antigravity(roots: list[Path], cutoff: datetime) -> _SourceResult:
+    result = _collect_result_usage_jsonl("Antigravity", roots, cutoff, accepted_names={"transcript.jsonl"},
+                                         usage_keys=("usage", "usageMetadata"), input_includes_cached=True)
+    # Transcript steps and generations use different IDs. Pick one source per
+    # session, keeping the existing source whenever a transcript was counted.
+    covered = {r.session_id for r in result.records}
+    for row in result.records:
+        if row.source_path:
+            path = Path(row.source_path)
+            if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
+                covered.add(path.parents[2].name)
+    seen: set[tuple[str, str | None]] = set()
+    for root in roots:
+        try:
+            databases = sorted((root.parent / "conversations").glob("*.db"))
+        except OSError:
+            result.skipped += 1
+            continue
+        for file in databases:
+            if file.stem in covered or not _local_file(file):
+                continue
+            wal = file.with_name(file.name + "-wal")
+            try:
+                if file.stat().st_mtime < cutoff.timestamp() and not (_local_file(wal) and wal.stat().st_mtime >= cutoff.timestamp()):
+                    continue
+                result.files += 1
+                with closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+                    db.execute("PRAGMA query_only = ON")
+                    db.execute("PRAGMA trusted_schema = OFF")
+                    for index, data in db.execute("""SELECT idx, data FROM gen_metadata
+WHERE typeof(idx) = 'integer' AND idx >= 0 AND typeof(data) = 'blob'
+  AND length(data) BETWEEN 1 AND 524288 ORDER BY idx"""):
+                        record = _generation_record(file, index, data)
+                        if record is None:
+                            result.skipped += 1
+                        elif (file.stem, record.request_id) not in seen:
+                            result.records.append(record)
+                            seen.add((file.stem, record.request_id))
+            except (OSError, sqlite3.Error):
+                result.skipped += 1
+    if result.files:
+        result.status = "ok" if result.records else "missing_valid_rows"
+    return result
 
 
 def _antigravity_step(obj: dict[str, Any], path: Path, line_number: int) -> UsageRecord | None:

@@ -627,9 +627,10 @@ final class UsageCollectorExperimentalAgentTests: XCTestCase {
         let snapshot = UsageCollector.collectUsageSnapshotForTests(
             kimiCodeRootURLs: roots, includeExperimentalAgentSources: true
         )
-        XCTAssertEqual(snapshot.sources["Kimi"]?.files, 2)
-        XCTAssertEqual(snapshot.sources["Kimi"]?.records, 3)
-        XCTAssertEqual(snapshot.totals.tokens, 127)
+        XCTAssertEqual(snapshot.sources["Kimi"]?.files, 3)
+        XCTAssertEqual(snapshot.sources["Kimi"]?.records, 4)
+        XCTAssertEqual(snapshot.totals.tokens, 139)
+        XCTAssertEqual(snapshot.daily.first?.models["root-2"], 12)
         XCTAssertEqual(snapshot.daily.first?.models["k2d8-preview"], 103)
         XCTAssertEqual(snapshot.daily.first?.models["root-0"], 12)
         XCTAssertEqual(snapshot.daily.first?.models["root-1"], 12)

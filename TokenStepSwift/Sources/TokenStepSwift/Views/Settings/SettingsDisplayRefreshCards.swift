@@ -143,6 +143,9 @@ struct SettingsExperimentalAgentSourcesCard: View {
                         sourceLine(name: "Qwen Code", sourceKey: "Qwen Code")
                         sourceLine(name: "Cursor", sourceKey: "Cursor")
                         sourceLine(name: "Cline", sourceKey: "Cline")
+                        ForEach(["Gemini CLI", "MiMo Code", "MiniMax Code", "Roo Code", "Kilo Code"], id: \.self) { name in
+                            sourceLine(name: name, sourceKey: name)
+                        }
                         sourceLine(name: "Copilot CLI", sourceKey: "Copilot CLI")
                         sourceLine(name: "Copilot Chat / CLI OTel", sourceKey: "Copilot OTel")
                         sourceLine(name: "Antigravity", sourceKey: "Antigravity")
@@ -235,6 +238,7 @@ struct SettingsExperimentalAgentSourcesCard: View {
     private func statusText(_ status: String) -> String {
         switch status {
         case "ok": return L("已计入实验统计")
+        case "covered_by_proxy": return L("已由 CC Switch 计入")
         case "discovered_no_usage": return L("已发现，暂不可统计")
         case "refreshing": return L("刷新中")
         case "pending_refresh": return L("等待刷新")

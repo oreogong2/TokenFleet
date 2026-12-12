@@ -150,6 +150,13 @@ def _pi_message(entry_id: str, _session_id: str, model: str) -> dict:
     }
 
 
+class _LedgerClock(datetime):
+    # Keep fixed SQLite and binary generation timestamps inside the 180-day window.
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 13, 0, 0, tzinfo=timezone.utc).astimezone(tz)
+
+
 class CollectorTests(unittest.TestCase):
     def test_cursor_csv_import_is_bom_safe_idempotent_and_deletable(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1311,6 +1318,110 @@ class CollectorTests(unittest.TestCase):
             for source in ("OpenCode", "Grok", "Qwen Code", "Cursor", "Cline"):
                 self.assertEqual(result.diagnostics.source_status[source], "ok")
 
+    def test_gemini_cli_counts_final_messages_once_across_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            root = home / ".gemini/tmp/project/chats"
+            stamp = datetime.now(timezone.utc).isoformat()
+            head = {"sessionId": "s1"}
+            msg = {"id": "a", "type": "gemini", "model": "gemini-test", "timestamp": stamp, "content": "PRIVATE"}
+            tokens = {"input": 100, "output": 10, "thoughts": 2, "cached": 40, "tool": 3, "total": 115}
+            write_jsonl(root / "session-old.json", [dict(head, messages=[dict(msg, tokens=tokens)])])
+            write_jsonl(root / "session-new.jsonl", [head, msg, {"id": "a", "tokens": tokens},
+                        dict(msg, id="b", tokens=tokens), dict(msg, id="b", tokens=tokens),
+                        dict(msg, id="c", type="user", tokens=tokens),
+                        dict(msg, id="d", tokens=dict(tokens, cached=101)),
+                        dict(msg, id="e", tokens=dict(tokens, total=155)),
+                        dict(msg, id="f", tokens=dict(tokens, input=True))])
+            write_jsonl(root / "other.jsonl", [head, dict(msg, id="ignore", tokens=tokens)])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 230)
+            self.assertEqual(result.buckets[0]["tool"], "Gemini CLI")
+            self.assertNotIn("PRIVATE", json.dumps(result.buckets))
+            self.assertEqual(result.diagnostics.source_files["Gemini CLI"], 2)
+
+    @mock.patch.object(collectors_module, "datetime", _LedgerClock)
+    def test_mimo_minimax_read_only_ledger_and_extension_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            paths = experimental_scan_paths(home)
+            originals = {}
+            for tool, sql in (("MiMo Code", """
+CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
+INSERT INTO message VALUES ('m1','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":15,"write":1}}}');
+INSERT INTO message VALUES ('bad','two','{"role":"user","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":100,"output":3}}');
+"""), ("MiniMax Code", """
+CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY,msg_id TEXT,session_id TEXT,ts INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,raw TEXT);
+INSERT INTO local_runtime_token_usage VALUES
+(1,'m1','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+(2,'m1','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+(3,'m2','s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
+(4,'bad','s2',1797076800070,'bad-model',100,10,5,8,2,'{"totalTokens":1000}');
+""")):
+                for filename in paths[tool]:
+                    db = Path(filename)
+                    db.parent.mkdir(parents=True, exist_ok=True)
+                    with closing(sqlite3.connect(db)) as connection:
+                        connection.executescript(sql)
+                    originals[db] = db.read_bytes()
+            for tool in ("Roo Code", "Kilo Code"):
+                message = {"type": "say", "ts": 1797076800000, "say": "api_req_started",
+                           "text": json.dumps({"tokensIn": 20, "tokensOut": 2, "cacheReads": 3, "modelId": "m"})}
+                bad = dict(message, ts=1797076800100, text=json.dumps({"tokensIn": 55, "tokensOut": -1}))
+                for root in paths[tool][:2]:
+                    write_jsonl(Path(root) / "task/ui_messages.json", [[message, bad]])
+                    write_jsonl(Path(root) / "task/reports/decoy/ui_messages.json", [[message]])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual({b["tool"]: _bucket_total(b) for b in result.buckets},
+                             {"MiMo Code": 31, "MiniMax Code": 245, "Roo Code": 25, "Kilo Code": 25})
+            for path, contents in originals.items():
+                self.assertEqual(path.read_bytes(), contents)
+
+    def test_missing_ledger_schema_or_malformed_session_does_not_block_other_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            paths = experimental_scan_paths(home)
+            self.assertEqual(set(paths), set(collectors_module.SWITCHED_EXPERIMENTAL_SOURCE_NAMES))
+            for tool in ("MiMo Code", "MiniMax Code"):
+                db = Path(paths[tool][0])
+                db.parent.mkdir(parents=True, exist_ok=True)
+                db.write_bytes(b"unreadable")
+            write_jsonl(home / ".gemini/tmp/project/chats/session-incomplete.jsonl",
+                        [{"sessionId": "x"}, {"type": "gemini", "id": "missing-time", "tokens": {}}])
+            write_jsonl(home / ".kimi/sessions/p/s/wire.jsonl", [{
+                "type": "step.end", "uuid": "ok", "time": datetime.now(timezone.utc).isoformat(),
+                "usage": {"inputOther": 10, "output": 2}}])
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 12)
+            self.assertEqual(result.diagnostics.source_status["MiniMax Code"], "query_failed")
+            self.assertEqual(result.diagnostics.source_status["MiMo Code"], "query_failed")
+            self.assertEqual(result.diagnostics.source_status["Gemini CLI"], "missing_valid_rows")
+
+    def test_alternate_agent_roots_do_not_recount_mirrors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            now = datetime.now(timezone.utc)
+            stamp = now.isoformat()
+            qoder = {"type": "assistant", "timestamp": stamp, "session_id": "q",
+                     "message": {"role": "assistant", "model": "q-test", "id": "q1",
+                                 "usage": {"input_tokens": 10, "output_tokens": 1}}}
+            write_jsonl(home / ".qoder/projects/p/a.jsonl", [qoder])
+            write_jsonl(home / ".qoder-cn/projects/p/a.jsonl", [qoder, dict(qoder, message=dict(qoder["message"], id="q2"))])
+            kimi = {"type": "step.end", "uuid": "e1", "time": int(now.timestamp() * 1000),
+                    "usage": {"inputOther": 20, "output": 2}}
+            write_jsonl(home / ".kimi/sessions/p/s/wire.jsonl", [kimi])
+            work = home / "AppData/Roaming/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home"
+            write_jsonl(work / "sessions/p/s/agents/one/wire.jsonl", [kimi, dict(kimi, uuid="e2")])
+            desktop = home / "AppData/Roaming/Claude-3p/claude-code-sessions/u/o/local_123"
+            write_jsonl(desktop / ".claude/projects/p/chat.jsonl", [qoder])
+            write_jsonl(desktop / "audit.jsonl", [dict(qoder, message=dict(qoder["message"], id="q3"))])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual({b["tool"]: _bucket_total(b) for b in result.buckets},
+                             {"Kimi": 44, "Qoder": 22, "Claude Code": 11})
+
     def test_native_provider_homes_are_opt_in_and_deduplicated(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
             home = Path(directory).resolve()
@@ -1366,6 +1477,36 @@ class CollectorTests(unittest.TestCase):
             result = collect_usage(home, include_experimental=True)
             self.assertEqual(result.total_tokens, 419)
             self.assertEqual({row["tool"] for row in result.buckets}, {"Codex", "Claude Code"})
+
+    @mock.patch.object(collectors_module, "datetime", _LedgerClock)
+    def test_antigravity_database_only_session_and_transcript_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            sql = """
+CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+INSERT INTO gen_metadata VALUES
+(1,X'0a3a22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+(2,X'0a3a22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+(3,X'0a3c22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a01154d4f44454c5f504c414345484f4c4445525f4d3136'),
+(4,X'0a3a22181007180520022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+(5,X'0AFFFF'),
+(6,X'FFFFFFFFFFFFFFFFFFFFFFFF01');
+"""
+            for name in ("antigravity-cli/conversations/first.db", "antigravity-ide/conversations/second.db",
+                         "antigravity-acp/conversations/second.db"):
+                db = home / ".gemini" / name
+                db.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(db)) as connection:
+                    connection.executescript(sql)
+            step = {"type": "PLANNER_RESPONSE", "status": "DONE", "source": "MODEL", "step_index": 0,
+                    "created_at": "2026-12-12T12:00:00Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50}
+            write_jsonl(home / ".gemini/antigravity/brain/first/.system_generated/logs/transcript.jsonl", [step])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 122)
+            self.assertEqual(result.buckets[0]["tool"], "Antigravity")
+            self.assertEqual(result.diagnostics.source_status["Antigravity"], "ok")
 
     def test_antigravity_completed_model_steps(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
