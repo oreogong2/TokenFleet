@@ -34,13 +34,13 @@ beta.11 在 macOS 与 Windows 默认开启实验 Agent 来源总开关，升级�
 | Cursor | 用户从 Cursor Dashboard 主动导入的 Usage CSV | 按新旧表头解析逐请求精确 token 与实际费用，重复导入自动去重；TokenFleet 只持久化时间、模型、token 和费用字段，不保留原始 CSV、账号或会话正文。个人账号没有公开稳定的逐请求 API，因此不读取 Cursor 登录态；团队管理员 API Key 后续作为独立入口。 |
 | Cline | `~/.cline/data/sessions/**/*.messages.json`；兼容旧版 VS Code `globalStorage/**/tasks/*/ui_messages.json` | 新版按官方 messages v1 合约读取 assistant 终态的模型、精确 token 与成本；旧版合并 `api_req_started` / `api_req_finished`，并兼容 deleted/subagent usage。迁移后同 ID 新旧任务只计新版，且不读取消息正文。新版 `inputTokens` 已包含缓存，不重复加 cache。 |
 | GitHub Copilot CLI / Chat | `${COPILOT_HOME:-~/.copilot}/session-store.db`；`COPILOT_OTEL_FILE_EXPORTER_PATH`；兼容 `~/.copilot/otel` | 当前 CLI 优先读取 `assistant_usage_events` 逐请求记录；旧版 CLI 与 Copilot Chat 读取 OpenTelemetry file exporter 中的 `chat` span，忽略 `invoke_agent` 根 span。同 session 且位于 store 覆盖窗口的 CLI OTel 会被压制；OTel 缺 conversation/session ID 时，只在 store 已覆盖的同一天压制 trace-ID fallback，较早历史与 Chat 仍保留。 |
-| [Antigravity](https://github.com/getagentseal/codeburn/blob/main/docs/providers/antigravity.md) | `~/.gemini/` 下 antigravity、antigravity-cli、antigravity-ide 和 antigravity-acp 的 `brain/**/.system_generated/logs/transcript.jsonl` 与 `conversations/*.db` | 先读逐次 usage / usageMetadata 和 MODEL 发出的 DONE 状态 PLANNER_RESPONSE。同一会话没有可计入的日志时，才查询 gen_metadata 中有明确模型、时间和用量的记录。按会话及响应 ID 去重，缺响应 ID 时回退序号。缺时间、占位模型、部分缺失的会话和旧版 .pb 可能漏计。 |
+| [Antigravity](https://github.com/getagentseal/codeburn/blob/main/docs/providers/antigravity.md) | `~/.gemini/` 下 antigravity、antigravity-cli、antigravity-ide 和 antigravity-acp 的 `brain/**/.system_generated/logs/transcript.jsonl` 与 `conversations/*.db` | 先读逐次 usage / usageMetadata 和 MODEL 发出的 DONE 状态 PLANNER_RESPONSE。同一会话没有可计入的日志时，才查询 gen_metadata 中有明确模型、时间和用量的记录。按会话及响应 ID 去重，缺响应 ID 时回退序号。生成记录缺少时间时，只取首个关联步骤的时间戳，不按文件修改日期推断。生成记录超过 4 MiB、步骤元数据超过 512 KiB、时间缺失、占位模型、只有部分日志的会话和旧版 .pb 可能漏计。 |
 | Droid | `~/.factory/projects/**/session.jsonl` | 按 Factory SDK 的 result `tokenUsage` 统计逐轮精确 token；主动跳过累计 `TokenUsageUpdate`，避免重复。已通过协议 fixture，仍待真实版本样本校准。 |
 | dsh | `${DSH_HOME:-~/.dsh}/sessions/**/session.jsonl.zstd`；兼容未压缩 `session.jsonl` | 按 DeepSeek Harness session 协议统计 `assistant/chunk usage`，没有 usage chunk 时才回退 message usage。压缩日志需要本机可执行的 `zstd`；全部不可读时显示 `missing_decoder`，明文可计但另有压缩-only 会话时显示 `partial_missing_decoder`，不会把缺失部分静默伪装成完整统计。 |
 | Pi | `${PI_CODING_AGENT_SESSION_DIR:-${PI_CODING_AGENT_DIR:-~/.pi/agent}/sessions}/**/*.jsonl` | 按官方 session v3 合约读取 assistant message 的模型、provider、精确 usage 与实际成本；按 session ID + entry ID 去重，不保留正文。Pi 是模型路由器，实际模型名原样进入模型统计。 |
 | OpenClaw | `${OPENCLAW_HOME:-${OPENCLAW_STATE_DIR:-~/.openclaw}}/agents/*/agent/openclaw-agent.sqlite`，兼容旧版/归档 `sessions/*.jsonl*` | 读取当前 `transcript_events.event_json` 的 assistant usage，并兼容 reset、deleted 和 SQLite 导入归档；按 session ID + event ID 跨 SQLite/JSONL 去重，保留模型、cache 和实际成本，不保存正文。远程 Gateway 的数据只存在远端主机，本地客户端不会假装已采集。 |
 
-以上新增的五种来源和补充目录仅通过模拟用量验证。仅凭安装了某个软件，无法判断它的版本是否保存了所需的用量字段。实验开关关闭时不扫描这些新增来源。
+新增的五种来源已用模拟数据验证。部分 Claude 桌面端本地记录和 Antigravity 日志也在一台 Mac 上做过离线核对。仅凭安装了某个软件，无法判断它的版本是否保存了所需的用量字段。实验开关关闭时不扫描这些新增来源。
 
 ### 通过其他客户端使用 Codex 和 Claude Code
 
@@ -53,9 +53,9 @@ beta.11 在 macOS 与 Windows 默认开启实验 Agent 来源总开关，升级�
 | [Orca](https://github.com/stablyai/orca/blob/main/src/main/codex-usage/codex-session-file-discovery.ts) | macOS 的 Application Support/orca 或 Windows 的 %APPDATA%/orca 下的 codex-runtime-home、codex-accounts、claude-profiles 各自的 home。 |
 | [Claude 桌面端的部分本地会话](https://github.com/ccusage/ccusage/issues/1200) | 兼容 Claude 和 Claude-3p 的 `local-agent-mode-sessions`、`claude-code-sessions` 下 `*/*/local_*/.claude/projects`，包括 Windows 商店安装目录。仅统计原生 assistant 用量，普通聊天、仅有 audit.jsonl 汇总或没有本机日志的云端会话不在此范围。 |
 
-TokenFleet 也识别进程可见的 CODEX_HOME、CLAUDE_CONFIG_DIR、T3CODE_HOME 和 PASEO_HOME。扩展目录须位于当前用户主目录内。仅在本机解析配置以定位日志，不上传配置、路径、对话正文或身份凭据。Codex 复用原生会话和分段去重规则，归档仅用于还原历史基线。Claude Code 按消息 ID、请求 ID 或事件 UUID 合并镜像记录，优先使用终态。没有可靠的逐次记录时，不通过额度百分比估算 Token。
+TokenFleet 也识别进程可见的 CODEX_HOME、CLAUDE_CONFIG_DIR、T3CODE_HOME 和 PASEO_HOME。扩展目录须位于当前用户主目录内。仅在本机解析配置以定位日志，不上传配置、路径、对话正文或身份凭据。Codex 复用原生会话和分段去重规则，归档仅用于还原历史基线。Claude Code 在同一目录的多个文件之间、不同目录之间都按消息 ID、请求 ID 或事件 UUID 合并镜像记录，优先使用终态。启用额外目录不改变原有记录的去重规则。没有可靠的逐次记录时，不通过额度百分比估算 Token。
 
-为限制后台扫描，配置文件最大 2 MiB，每个原生工具最多额外发现 64 个配置目录。Claude 桌面端另外检查最多 512 个本地会话目录，超出范围的记录可能漏计。这些路径已用合成目录和日志校验。不同客户端版本和安装方式仍需单独核实。
+为限制后台扫描，配置文件最大 2 MiB，每个原生工具最多额外发现 64 个配置目录。Claude 桌面端另外检查最多 512 个本地会话目录，超出范围的记录可能漏计。这些路径已用模拟目录和日志校验。记录是否进入榜单还取决于实际使用日期和统计天数。不同客户端版本和安装方式仍需单独核实。
 
 ## ZCode（macOS 随实验总开关；Windows 自动识别且不受开关控制）
 

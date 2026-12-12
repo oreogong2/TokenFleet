@@ -3064,6 +3064,21 @@ def _prefer_copilot_session_store(store: _SourceResult, otel: _SourceResult) -> 
             otel.status = "deduped_by_session_store"
 
 
+def _generation_number(data: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    for shift in range(0, 64, 7):
+        if pos >= len(data):
+            raise ValueError("truncated field")
+        byte = data[pos]
+        pos += 1
+        if shift == 63 and byte > 1:
+            raise ValueError("oversized field")
+        result |= (byte & 127) << shift
+        if byte < 128:
+            return result, pos
+    raise ValueError("invalid integer")
+
+
 def _generation_fields(data: bytes, keep: set[int]) -> dict[int, Any]:
     """Read a bounded set of singular protobuf fields without decoding chat text."""
     pos = 0
@@ -3071,18 +3086,8 @@ def _generation_fields(data: bytes, keep: set[int]) -> dict[int, Any]:
 
     def number() -> int:
         nonlocal pos
-        result = 0
-        for shift in range(0, 64, 7):
-            if pos >= len(data):
-                raise ValueError("truncated field")
-            byte = data[pos]
-            pos += 1
-            if shift == 63 and byte > 1:
-                raise ValueError("oversized field")
-            result |= (byte & 127) << shift
-            if byte < 128:
-                return result
-        raise ValueError("invalid integer")
+        result, pos = _generation_number(data, pos)
+        return result
 
     if not isinstance(data, bytes):
         raise ValueError("invalid metadata")
@@ -3105,16 +3110,33 @@ def _generation_fields(data: bytes, keep: set[int]) -> dict[int, Any]:
     return fields
 
 
-def _generation_record(path: Path, index: int, data: bytes) -> UsageRecord | None:
+def _generation_record(path: Path, index: int, data: bytes, db: sqlite3.Connection) -> UsageRecord | None:
     try:
-        chat = _generation_fields(_generation_fields(data, {1})[1], {4, 9, 19})
+        envelope = _generation_fields(data, {1, 2})
+        chat = _generation_fields(envelope[1], {4, 9, 19})
         values = _generation_fields(chat[4], {2, 3, 4, 5, 9, 10, 11})
         model = chat[19].decode("ascii")
         if len(model) > 128 or not re.fullmatch(
             r"(?:gemini|claude|gpt|claude-(?:opus|sonnet|haiku))-[0-9][A-Za-z0-9._-]*", model
         ):
             return None
-        stamp = _generation_fields(chat[9], {4})[4]
+        stamp = _generation_fields(chat.get(9, b""), {4}).get(4)
+        if stamp is None:
+            # For builds without created_at use only the first linked step's
+            # timestamp. Modification times are not evidence of the usage date.
+            if not isinstance(envelope.get(2), bytes):
+                return None
+            first, _ = _generation_number(envelope[2], 0)
+            try:
+                row = db.execute("SELECT metadata FROM steps WHERE idx = ? AND typeof(metadata) = 'blob' "
+                                 "AND length(metadata) BETWEEN 1 AND 524288 LIMIT 1", (first,)).fetchone()
+            except sqlite3.Error:
+                return None
+            if row is None:
+                return None
+            stamp = _generation_fields(row[0], {1})[1]
+            if not isinstance(stamp, bytes):
+                return None
         if type(stamp) is int:
             timestamp = _parse_epoch_time(stamp)
         elif b"T" in stamp and stamp[:1].isdigit():
@@ -3176,8 +3198,8 @@ def _collect_antigravity(roots: list[Path], cutoff: datetime) -> _SourceResult:
                     db.execute("PRAGMA trusted_schema = OFF")
                     for index, data in db.execute("""SELECT idx, data FROM gen_metadata
 WHERE typeof(idx) = 'integer' AND idx >= 0 AND typeof(data) = 'blob'
-  AND length(data) BETWEEN 1 AND 524288 ORDER BY idx"""):
-                        record = _generation_record(file, index, data)
+  AND length(data) BETWEEN 1 AND 4194304 ORDER BY idx"""):
+                        record = _generation_record(file, index, data, db)
                         if record is None:
                             result.skipped += 1
                         elif (file.stem, record.request_id) not in seen:

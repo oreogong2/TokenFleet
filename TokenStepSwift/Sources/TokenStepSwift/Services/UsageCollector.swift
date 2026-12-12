@@ -9,7 +9,7 @@ struct UsageCollectionFileState: Codable, Equatable {
 }
 
 struct UsageCollectionState: Codable, Equatable {
-    var schemaVersion = 5
+    var schemaVersion = 6
     var historyDays: Int
     var includesExperimentalAgentSources: Bool
     var windowDay: String
@@ -2653,12 +2653,15 @@ enum UsageCollector {
         modifiedSince cutoffDate: Date?
     ) -> CollectorResult {
         let paths = Set(rootURLs.flatMap { jsonlFiles(under: $0, modifiedSince: cutoffDate) })
+        // Forks and restored transcripts can repeat one response across files
+        // within a single home. Adding an empty desktop profile must not change totals.
+        let mergeFiles = paths.count > 1
         var records: [UsageRecord] = []
 
         for path in paths.sorted(by: { $0.path < $1.path }) {
             livePaths.insert(path.path)
             if let cached = cachedRecords(for: path, tool: "Claude Code", cache: cache),
-               rootURLs.count == 1 || cached.allSatisfy({ $0.claudeCompleted != nil }) {
+               !mergeFiles || cached.allSatisfy({ $0.claudeCompleted != nil }) {
                 records.append(contentsOf: cached)
                 continue
             }
@@ -2713,7 +2716,7 @@ enum UsageCollector {
             updateCache(path: path, tool: "Claude Code", records: fileRecords, cache: &cache)
         }
 
-        if rootURLs.count > 1 {
+        if mergeFiles {
             // Cached and freshly parsed copies of the same response may coexist.
             var indices: [String: Int] = [:]
             var unique: [UsageRecord] = []
@@ -4535,40 +4538,41 @@ enum UsageCollector {
         return results
     }
 
-    // Only singular accounting fields from gen_metadata. Unknown fields are
-    // skipped by length. No traversal of conversation steps or tool payloads.
+    // Read only the selected accounting and timestamp fields. Skip all other
+    // blocks by length, including large trace and tool metadata.
     private struct GenerationFields {
         var numbers: [Int: Int] = [:]
         var blocks: [Int: Data] = [:]
 
+        static func varint(_ bytes: Data, _ pos: inout Int) -> UInt64? {
+            var n: UInt64 = 0
+            for shift in stride(from: 0, through: 63, by: 7) {
+                guard pos < bytes.endIndex else { return nil }
+                let byte = bytes[pos]
+                pos += 1
+                if shift == 63 && byte > 1 { return nil }
+                n |= UInt64(byte & 127) << shift
+                if byte < 128 { return n }
+            }
+            return nil
+        }
+
         init?(_ bytes: Data?, keep: Set<Int>) {
             guard let bytes else { return nil }
             var pos = bytes.startIndex
-            func varint() -> UInt64? {
-                var n: UInt64 = 0
-                for shift in stride(from: 0, through: 63, by: 7) {
-                    guard pos < bytes.endIndex else { return nil }
-                    let byte = bytes[pos]
-                    pos += 1
-                    if shift == 63 && byte > 1 { return nil }
-                    n |= UInt64(byte & 127) << shift
-                    if byte < 128 { return n }
-                }
-                return nil
-            }
             while pos < bytes.endIndex {
-                guard let tag = varint(), tag >= 8, tag <= UInt32.max else { return nil }
+                guard let tag = Self.varint(bytes, &pos), tag >= 8, tag <= UInt32.max else { return nil }
                 let field = Int(tag >> 3), wire = Int(tag & 7)
                 guard numbers[field] == nil, blocks[field] == nil else { return nil }
                 switch wire {
                 case 0:
-                    guard let value = varint() else { return nil }
+                    guard let value = Self.varint(bytes, &pos) else { return nil }
                     if keep.contains(field) {
                         guard let n = Int(exactly: value) else { return nil }
                         numbers[field] = n
                     }
                 case 1, 2, 5:
-                    let width = wire == 2 ? varint() : UInt64(wire == 1 ? 8 : 4)
+                    let width = wire == 2 ? Self.varint(bytes, &pos) : UInt64(wire == 1 ? 8 : 4)
                     guard let width, width <= bytes.endIndex - pos else { return nil }
                     let end = pos + Int(width)
                     if keep.contains(field) {
@@ -4582,22 +4586,35 @@ enum UsageCollector {
         }
     }
 
-    private static func generationRecord(_ data: Data, file: URL, index: Int64) -> UsageRecord? {
-        guard let chat = GenerationFields(GenerationFields(data, keep: [1])?.blocks[1], keep: [4, 9, 19]),
+    private static func generationRecord(
+        _ data: Data, file: URL, index: Int64, firstStep: (Int64) -> Data?
+    ) -> UsageRecord? {
+        guard let envelope = GenerationFields(data, keep: [1, 2]),
+              let chat = GenerationFields(envelope.blocks[1], keep: [4, 9, 19]),
               let usage = GenerationFields(chat.blocks[4], keep: [2, 3, 4, 5, 9, 10, 11]),
               usage.blocks.keys.allSatisfy({ $0 == 11 }),
               let modelData = chat.blocks[19], modelData.count <= 128,
               let model = String(data: modelData, encoding: .ascii),
               model.range(of: #"^(?:gemini|claude|gpt|claude-(?:opus|sonnet|haiku))-[0-9][A-Za-z0-9._-]*\z"#,
                           options: .regularExpression) != nil,
-              let metadata = GenerationFields(chat.blocks[9], keep: [4]) else { return nil }
+              let metadata = GenerationFields(chat.blocks[9] ?? Data(), keep: [4]) else { return nil }
+        var stamp = metadata.blocks[4]
+        if stamp == nil && metadata.numbers[4] == nil {
+            // Some builds only record creation time on the first linked step.
+            // Never infer a billing day from file modification time.
+            guard let packed = envelope.blocks[2] else { return nil }
+            var offset = packed.startIndex
+            guard let raw = GenerationFields.varint(packed, &offset), let step = Int64(exactly: raw),
+                  let first = GenerationFields(firstStep(step), keep: [1]) else { return nil }
+            stamp = first.blocks[1]
+        }
         let timestamp: Date
         if let raw = metadata.numbers[4], let seconds = epochSeconds(raw), seconds < 253402300800 {
             timestamp = Date(timeIntervalSince1970: seconds)
-        } else if let time = metadata.blocks[4], let text = String(data: time, encoding: .ascii),
+        } else if let time = stamp, let text = String(data: time, encoding: .ascii),
                   let parsed = parseISO(text) {
             timestamp = parsed
-        } else if let time = GenerationFields(metadata.blocks[4], keep: [1, 2]), time.blocks.isEmpty,
+        } else if let time = GenerationFields(stamp, keep: [1, 2]), time.blocks.isEmpty,
                   let sec = time.numbers[1], sec < 253402300800, (time.numbers[2] ?? 0) < 1_000_000_000 {
             timestamp = Date(timeIntervalSince1970: Double(sec))
         } else { return nil }
@@ -4628,18 +4645,32 @@ enum UsageCollector {
         let sql = """
         SELECT idx, data FROM gen_metadata
         WHERE typeof(idx) = 'integer' AND idx >= 0 AND typeof(data) = 'blob'
-          AND length(data) BETWEEN 1 AND 524288 ORDER BY idx
+          AND length(data) BETWEEN 1 AND 4194304 ORDER BY idx
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(statement) }
+        var stepQuery: OpaquePointer?
+        let stepSQL = """
+        SELECT metadata FROM steps WHERE idx = ? AND typeof(metadata) = 'blob'
+          AND length(metadata) BETWEEN 1 AND 524288 LIMIT 1
+        """
+        sqlite3_prepare_v2(db, stepSQL, -1, &stepQuery, nil)
+        defer { sqlite3_finalize(stepQuery) }
+        func firstStep(_ index: Int64) -> Data? {
+            guard let stepQuery, sqlite3_reset(stepQuery) == SQLITE_OK,
+                  sqlite3_bind_int64(stepQuery, 1, index) == SQLITE_OK,
+                  sqlite3_step(stepQuery) == SQLITE_ROW,
+                  let blob = sqlite3_column_blob(stepQuery, 0) else { return nil }
+            return Data(bytes: blob, count: Int(sqlite3_column_bytes(stepQuery, 0)))
+        }
         var rows: [UsageRecord] = []
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_ROW:
                 guard let blob = sqlite3_column_blob(statement, 1) else { continue }
                 let data = Data(bytes: blob, count: Int(sqlite3_column_bytes(statement, 1)))
-                if let record = generationRecord(data, file: file, index: sqlite3_column_int64(statement, 0)) {
+                if let record = generationRecord(data, file: file, index: sqlite3_column_int64(statement, 0), firstStep: firstStep) {
                     rows.append(record)
                 }
             case SQLITE_DONE: return rows

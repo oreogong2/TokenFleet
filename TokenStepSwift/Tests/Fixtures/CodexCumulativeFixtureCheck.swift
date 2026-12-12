@@ -88,11 +88,19 @@ struct CodexCumulativeFixtureCheck {
             let partial = jsonLine(["type": "assistant", "timestamp": "2026-12-12T12:01:00Z",
                 "uuid": "stable-entry", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
             try write(desktop + ".claude/projects/a/agent.jsonl", [assistant, final])
-            try write(".claude/projects/b/partial.jsonl", [partial])
+            try write(".claude/projects/b/partial.jsonl", [partial, assistant])
+            try write(".claude/projects/another/fork.jsonl", [assistant, final])
             try write("Library/Application Support/Claude-3p/claude-code-sessions/user/org/local_2/.claude/projects/p/copy.jsonl",
                       [assistant, final])
             let off = UsageCollector.nativeRoots(homeURL: home, includeExperimental: false, environment: [:])
             try expectEqual(off.codex.count + off.claude.count, 2, "extra roots are opt-in")
+            let mainOnly = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: off.claude)
+            try expectEqual(mainOnly.totals.tokens, 19, "merge same-home mirrors and prefer the completed response")
+            try expectEqual(mainOnly.sources["Claude Code"]?.records, 2, "one record per response across files")
+            let empty = home.appendingPathComponent("empty-profile", isDirectory: true)
+            try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+            let withEmpty = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: off.claude + [empty])
+            try expectEqual(withEmpty.totals.tokens, mainOnly.totals.tokens, "empty extra profiles cannot change totals")
             let roots = UsageCollector.nativeRoots(homeURL: home, includeExperimental: true, environment: [:])
             try expectEqual(roots.codex.count, 5, "only active, safe native roots")
             try expectEqual(roots.claude.count, 5, "Paseo, Orca and nested native Claude homes")
@@ -118,8 +126,9 @@ struct CodexCumulativeFixtureCheck {
             try write("cli/brain/first" + file, [jsonLine(step)] + lines)
             try write("ide/brain/first" + file, [jsonLine(step)])
             try write("ide/brain/second" + file, [jsonLine(step)])
-            // One 62-token generation. Output 3 includes 2 thoughts. The
-            // remaining rows are a replay, placeholder, contradiction and corrupt wire data.
+            // A 62-token generation with thinking already in output, and a
+            // 23-token generation whose first linked step supplies its date.
+            // Ignore replays, placeholders, wrong totals, missing links and corrupt fields.
             let dbSQL = """
             CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
             INSERT INTO gen_metadata VALUES
@@ -129,6 +138,12 @@ struct CodexCumulativeFixtureCheck {
             (4,X'0a3a22181007180520022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
             (5,X'0AFFFF'),
             (6,X'FFFFFFFFFFFFFFFFFFFFFFFF01');
+            CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+            INSERT INTO steps VALUES (144,X'0a0608c0eef4d806');
+            INSERT INTO gen_metadata VALUES
+            (7,CAST(X'0a222208101418035a0272324a009a011367656d696e692d342d6e656f6e2d7868696768120390011442e0fa20' || zeroblob(540000) AS BLOB)),
+            (8,X'0a222208101418035a0272334a009a011367656d696e692d342d6e656f6e2d78686967681203029001'),
+            (9,X'0a222208101418035a0272344a009a011367656d696e692d342d6e656f6e2d7868696768120180');
             """
             for path in ["cli/conversations/first.db", "cli/conversations/third.db", "ide/conversations/third.db"] {
                 try createDatabase(home.appendingPathComponent(path), dbSQL)
@@ -136,8 +151,8 @@ struct CodexCumulativeFixtureCheck {
             let ag = UsageCollector.collectUsageSnapshotForTests(
                 antigravityRootURLs: ["cli", "ide"].map { home.appendingPathComponent($0 + "/brain") },
                 includeExperimentalAgentSources: true)
-            try expectEqual(ag.totals.tokens, 182, "two completed steps and one database-only generation")
-            try expectEqual(ag.sources["Antigravity"]?.records, 3, "deduplicate by session, step and response")
+            try expectEqual(ag.totals.tokens, 205, "two completed steps and two database-only generations")
+            try expectEqual(ag.sources["Antigravity"]?.records, 4, "deduplicate by session, step and response")
         }
     }
 

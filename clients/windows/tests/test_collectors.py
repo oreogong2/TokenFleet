@@ -1491,6 +1491,12 @@ INSERT INTO gen_metadata VALUES
 (4,X'0a3a22181007180520022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
 (5,X'0AFFFF'),
 (6,X'FFFFFFFFFFFFFFFFFFFFFFFF01');
+CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+INSERT INTO steps VALUES (144,X'0a0608c0eef4d806');
+INSERT INTO gen_metadata VALUES
+(7,CAST(X'0a222208101418035a0272324a009a011367656d696e692d342d6e656f6e2d7868696768120390011442e0fa20' || zeroblob(540000) AS BLOB)),
+(8,X'0a222208101418035a0272334a009a011367656d696e692d342d6e656f6e2d78686967681203029001'),
+(9,X'0a222208101418035a0272344a009a011367656d696e692d342d6e656f6e2d7868696768120180');
 """
             for name in ("antigravity-cli/conversations/first.db", "antigravity-ide/conversations/second.db",
                          "antigravity-acp/conversations/second.db"):
@@ -1504,7 +1510,7 @@ INSERT INTO gen_metadata VALUES
             write_jsonl(home / ".gemini/antigravity/brain/first/.system_generated/logs/transcript.jsonl", [step])
             self.assertEqual(collect_usage(home).total_tokens, 0)
             result = collect_usage(home, include_experimental=True)
-            self.assertEqual(result.total_tokens, 122)
+            self.assertEqual(result.total_tokens, 145)
             self.assertEqual(result.buckets[0]["tool"], "Antigravity")
             self.assertEqual(result.diagnostics.source_status["Antigravity"], "ok")
 
