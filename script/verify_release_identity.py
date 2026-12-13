@@ -85,6 +85,11 @@ def verify_sources(root: Path) -> tuple[str, str]:
         actual = one_match(shell_pattern, read_text(root / relative), relative)
         require(actual == release, f"{relative} default {actual!r} != {release!r}")
 
+    windows_constants = read_text(root / "clients/windows/tokenfleet/constants.py")
+    windows_release = one_match(r'^APP_VERSION = "([^"]+)"$', windows_constants, "Windows app version")
+    require(windows_release == release,
+            f"Windows release {windows_release!r} != configured release {release!r}")
+
     swift_protocol = read_text(
         root / "TokenStepSwift" / "Sources" / "TokenStepSwift" / "Services" / "TeamSyncProtocol.swift"
     )
