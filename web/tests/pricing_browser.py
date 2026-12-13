@@ -73,8 +73,11 @@ def main():
             page.set_viewport_size({"width": width, "height": 1000})
             page.goto(f"{base}/rank", wait_until="networkidle")
             row = page.locator(".community-rank-row")
-            assert "已计价部分 US$0.19 · 部分模型无公开价 · 覆盖 3%" in row.inner_text()
-            assert row.locator(".community-primary small").evaluate("el => el.scrollHeight <= el.clientHeight")
+            price = row.locator(".community-primary .rank-price")
+            assert price.is_visible()
+            assert price.inner_text() == "US$0.19 · 部分计价 · 覆盖 3%"
+            assert price.get_attribute("title") == "已计价部分 US$0.19 · 部分模型无公开价 · 覆盖 3%"
+            assert price.evaluate("el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth")
             assert_no_horizontal_overflow(page)
             page.screenshot(path=str(ARTIFACT_DIR / f"pricing-rank-{width}.png"), full_page=True)
             row.get_by_role("link", name="部分计价示例").click()
@@ -99,11 +102,17 @@ def main():
                 "完整计价示例", "部分计价示例", "全部未定价示例",
             ]
             assert [row.locator(".community-rank b").inner_text() for row in rows.all()] == ["01", "02", "03"]
-            assert "US$0.30" in rows.nth(0).inner_text()
-            assert "已计价部分 US$0.19" in rows.nth(1).inner_text()
-            assert rows.nth(2).locator(".community-primary small").inner_text() == "未定价"
+            assert [row.locator(".rank-price strong").inner_text() for row in rows.all()] == [
+                "US$0.30", "US$0.19", "未定价",
+            ]
+            assert [row.locator(".rank-price small").inner_text() for row in rows.all()] == [
+                "已计价 · 覆盖 100%", "部分计价 · 覆盖 3%", "缺少公开单价",
+            ]
+            assert "部分计价只加总有公开价的用量" in page.locator(".rank-price-note").inner_text()
             assert "费用榜只比较完整计价" not in page.locator(".community-privacy").inner_text()
             for row in rows.all():
+                assert row.locator(".rank-price strong").is_visible()
+                assert row.locator(".rank-price small").is_visible()
                 assert row.locator(".community-primary strong").evaluate(
                     "el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight"
                 ), "Cost headline must remain fully visible"
