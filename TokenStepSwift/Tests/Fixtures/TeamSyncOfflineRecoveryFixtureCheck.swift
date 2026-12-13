@@ -39,6 +39,22 @@ private actor OfflineThenRecoveryHTTPClient: TeamSyncHTTPClient {
     }
 }
 
+private struct RankFixtureHTTPClient: TeamSyncHTTPClient {
+    var status = 200
+    var valid = true
+    var cancelBeforeResponse = false
+
+    func send(_ request: URLRequest) async throws -> TeamSyncHTTPResponse {
+        guard request.url?.path == "/api/v1/devices/me/community-rank", request.httpMethod == "GET",
+              request.httpBody == nil, request.value(forHTTPHeaderField: "X-Signature") != nil else {
+            throw FixtureFailure.failed("expected only a signed rank read")
+        }
+        let rank = #"{"public_id":"123e4567-e89b-12d3-a456-426614174000","public_profile_enabled":false,"period":"today","metric":"tokens","total_entries":0}"#
+        if cancelBeforeResponse { withUnsafeCurrentTask { $0?.cancel() } }
+        return TeamSyncHTTPResponse(data: Data((valid ? rank : "{}").utf8), statusCode: status)
+    }
+}
+
 private final class FixtureCredentialStore: TeamSyncCredentialStoring {
     var isAvailable: Bool { true }
     private var values: [String: String]
@@ -203,6 +219,7 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(recoveredState.lastSyncAt == retryAt, "Recovery time was not persisted")
         try expect(recoveredState.lastLedgerVersion == 7, "Recovery ledger was not persisted")
         try expect(recoveredState.syncedBucketHashes.count == 1, "Recovered bucket was not committed")
+        try await checkLocalKeychainRecovery(stateStore)
         let snapshotAfterRecovery = try canonicalJSON(snapshot)
         try expect(
             snapshotAfterRecovery == snapshotBeforeSync,
@@ -212,6 +229,54 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
             !FileManager.default.fileExists(atPath: AppPaths.usageJSON.path),
             "Team sync wrote to the local usage snapshot path"
         )
+    }
+
+    private static func checkLocalKeychainRecovery(_ store: FileTeamSyncStateStore) async throws {
+        let original = try unwrap(store.load(), "Missing synchronized state")
+        var stopped = original
+        stopped.automaticRetryStopped = true
+        stopped.terminalReason = .credentials
+        stopped.failureCount = 1
+        stopped.lastError = TeamSyncProtocolError.credentialsUnavailable.localizedDescription
+        func service(_ http: RankFixtureHTTPClient) -> TeamSyncService {
+            TeamSyncService(
+                httpClient: http,
+                credentialStore: FixtureCredentialStore(values: ["fixture-server-device": "fixture-device-secret"]),
+                stateStore: store,
+                machineFingerprint: { String(repeating: "a", count: 64) }
+            )
+        }
+        try store.save(stopped)
+        for http in [RankFixtureHTTPClient(status: 401), RankFixtureHTTPClient(status: 403),
+                     RankFixtureHTTPClient(valid: false)] {
+            do {
+                _ = try await service(http).fetchCommunityRank(serverURL: stopped.serverURL, recoverLocalReadFailure: true)
+                throw FixtureFailure.failed("invalid rank was accepted")
+            } catch let error as TeamSyncProtocolError {
+                try expect(error == (http.valid ? .httpStatus(http.status) : .invalidCommunityRankResponse),
+                           "unexpected rank error")
+            }
+            try expect(store.load() == stopped, "failed authentication changed the binding or resumed sync")
+        }
+        let live = service(RankFixtureHTTPClient())
+        _ = try await live.fetchCommunityRank(serverURL: stopped.serverURL)
+        try expect(store.load() == stopped, "reading rank while sync is off resumed uploads")
+        let cancelling = service(RankFixtureHTTPClient(cancelBeforeResponse: true))
+        let origin = stopped.serverURL
+        _ = try await Task {
+            try await cancelling.fetchCommunityRank(serverURL: origin, recoverLocalReadFailure: true)
+        }.value
+        try expect(store.load() == stopped, "sync resumed after disabling it during a rank request")
+        for error in [TeamSyncProtocolError.httpStatus(401), .httpStatus(403), .reconnectRequired] {
+            var rejected = stopped
+            rejected.lastError = error.localizedDescription
+            try store.save(rejected)
+            _ = try await live.fetchCommunityRank(serverURL: stopped.serverURL, recoverLocalReadFailure: true)
+            try expect(store.load() == rejected, "rank read overrode a credential rejection")
+        }
+        try store.save(stopped)
+        _ = try await live.fetchCommunityRank(serverURL: stopped.serverURL, recoverLocalReadFailure: true)
+        try expect(store.load() == original, "local read recovery changed prior receipts or failed to resume")
     }
 
     #if TOKENFLEET_IMPORT_APP_MODULE
@@ -244,6 +309,7 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(state.snapshotForSync == nil, "temporary startup value exposed for sync")
         await state.waitForInitialSnapshot()
         try expect(state.snapshotForSync?.totals.tokens == 10, "loaded cache did not become available for sync")
+        try expect(state.usageStatusText == L("本机用量"), "local data was presented as an acknowledged upload")
         let generated = Date(timeIntervalSince1970: 1_700_000_000) // Before the fixture; no collection.
         var changes = 0
         let observed = state.objectWillChange.sink { changes += 1 }

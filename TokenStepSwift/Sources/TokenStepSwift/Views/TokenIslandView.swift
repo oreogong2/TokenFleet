@@ -174,7 +174,7 @@ private struct TokenIslandExpandedView: View {
                 Circle()
                     .fill(appState.isRefreshing ? Color.secondary.opacity(0.66) : Color.tokenGreen)
                     .frame(width: 6, height: 6)
-                Text(appState.isRefreshing ? L("同步中") : L("已同步"))
+                Text(appState.usageStatusText)
                     .font(.caption2.weight(.heavy))
                     .foregroundStyle(Color.tokenInk.opacity(0.70))
             }

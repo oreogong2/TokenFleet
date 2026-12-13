@@ -118,7 +118,7 @@ struct DashboardScreenshotView: View {
                     Circle()
                         .fill(Color.tokenGreen)
                         .frame(width: 7, height: 7)
-                    Text(L("已同步"))
+                    Text(appState.usageStatusText)
                         .font(.callout.weight(.bold))
                 }
                 .padding(.horizontal, 10)

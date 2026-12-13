@@ -18,7 +18,7 @@ struct PopoverFooterView: View {
                 }
             }
 
-            PopoverFooterButton(title: appState.isRefreshing ? L("同步中") : L("刷新")) {
+            PopoverFooterButton(title: appState.isRefreshing ? L("刷新中") : L("刷新")) {
                 appState.refresh()
             }
             .disabled(appState.isRefreshing)

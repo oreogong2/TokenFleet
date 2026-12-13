@@ -42,6 +42,23 @@ enum TeamSyncManualRetryPolicy {
     }
 }
 
+extension TeamSyncPersistentState {
+    // v1 persisted the localized text, with the same terminal reason for a
+    // local read failure and a server rejection. Only recognize the former.
+    var stoppedOnLocalKeychainRead: Bool {
+        guard automaticRetryStopped, terminalReason == .credentials,
+              retryPolicyVersion == 1, let lastError else { return false }
+        switch lastError {
+        case "无法从钥匙串读取设备凭证，请重新连接。",
+             "無法從鑰匙圈讀取裝置憑證，請重新連線。",
+             "The device credential could not be read from Keychain. Reconnect the device.":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 actor TeamSyncService {
     static let live = TeamSyncService(
         httpClient: URLSessionTeamSyncHTTPClient(),
@@ -232,6 +249,7 @@ actor TeamSyncService {
 
     func fetchCommunityRank(
         serverURL rawServerURL: String,
+        recoverLocalReadFailure: Bool = false,
         now: Date = Date()
     ) async throws -> TeamSyncCommunityRank {
         guard credentialStore.isAvailable else {
@@ -264,6 +282,7 @@ actor TeamSyncService {
         } catch {
             throw TeamSyncProtocolError.credentialStoreTemporarilyUnavailable
         }
+        let epoch = operationEpoch
         let request = try TeamSyncProtocol.communityRankURLRequest(
             serverURL: normalizedServerURL,
             deviceID: deviceID,
@@ -296,6 +315,21 @@ actor TeamSyncService {
             from: response.data
         ), rank.isValid else {
             throw TeamSyncProtocolError.invalidCommunityRankResponse
+        }
+        // A valid signed /devices/me response proves that the original
+        // Keychain item is readable again and the server accepts this device.
+        // Never revive a server rejection or overwrite a concurrent change.
+        if recoverLocalReadFailure, state.stoppedOnLocalKeychainRead,
+           !Task.isCancelled, operationEpoch == epoch, activeOperationID == nil,
+           currentState == state, try currentMachineFingerprint() == state.machineFingerprint {
+            var recovered = state
+            recovered.automaticRetryStopped = false
+            recovered.terminalReason = nil
+            recovered.lastError = nil
+            recovered.failureCount = 0
+            recovered.nextAttemptAt = nil
+            do { try stateStore.save(recovered) }
+            catch { throw TeamSyncProtocolError.stateUnavailable }
         }
         return rank
     }

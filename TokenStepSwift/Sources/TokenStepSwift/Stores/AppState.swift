@@ -82,6 +82,8 @@ final class AppState: ObservableObject {
     private var initialUsageRefreshTask: Task<Void, Never>?
     private var teamSyncStateLoadTask: Task<Void, Never>?
     private var pendingInitialRankRefresh = false
+    private var communityRankTask: Task<Void, Never>?
+    private var pendingKeychainCheck = false
     private var foregroundRefreshSurfaces = Set<String>()
     private var pendingRefreshAfterCurrent = false
     private var pendingForcedRefresh = false
@@ -356,9 +358,9 @@ final class AppState: ObservableObject {
                 additionalDeviceCode = nil
             }
             configureTeamSyncTimer()
-            if pendingInitialRankRefresh {
+            if pendingInitialRankRefresh || shouldCheckKeychain {
                 pendingInitialRankRefresh = false
-                refreshCommunityRank()
+                refreshCommunityRank(force: shouldCheckKeychain)
             }
         }
     }
@@ -415,8 +417,8 @@ final class AppState: ObservableObject {
 
     var usageStatusText: String {
         if isLoadingSnapshot { return L("正在读取用量") }
-        if isRefreshing { return L("同步中") }
-        return hasUsageSnapshot ? L("已同步") : L("暂无用量数据")
+        if isRefreshing { return L("刷新中") }
+        return hasUsageSnapshot ? L("本机用量") : L("暂无用量数据")
     }
 
     var snapshotForSync: UsageSnapshot? {
@@ -816,14 +818,29 @@ final class AppState: ObservableObject {
             teamSyncActionError = TeamSyncProtocolError.notEnrolled.localizedDescription
             return
         }
-        if !enabled { pendingSync = PendingTeamUsageSync() }
+        if !enabled { stopPendingSync() }
         settings.teamSyncEnabled = enabled
         saveSettingsAndReload()
         teamSyncActionError = nil
         configureTeamSyncTimer()
-        if enabled {
+        if shouldCheckKeychain {
+            // A previous read with sync switched off cannot authorize recovery.
+            // Check once even with manual refresh and a fresh cached rank.
+            if communityRankTask != nil { pendingKeychainCheck = true }
+            else { refreshCommunityRank(force: true) }
+        } else if enabled {
             syncTeamUsage(force: true)
         }
+    }
+
+    private var shouldCheckKeychain: Bool {
+        settings.teamSyncEnabled && teamSyncState?.stoppedOnLocalKeychainRead == true
+    }
+
+    private func stopPendingSync() {
+        pendingSync = PendingTeamUsageSync()
+        pendingKeychainCheck = false
+        if shouldCheckKeychain { communityRankTask?.cancel() }
     }
 
     func syncTeamUsage(force: Bool) {
@@ -889,7 +906,7 @@ final class AppState: ObservableObject {
         // Stop every automatic path before touching the Keychain. If deletion
         // fails, keep the binding visible for an explicit retry but never
         // silently resume uploads.
-        pendingSync = PendingTeamUsageSync()
+        stopPendingSync()
         settings.teamSyncEnabled = false
         saveSettingsAndReload()
         teamSyncTimer?.invalidate()
@@ -932,7 +949,7 @@ final class AppState: ObservableObject {
             if isRefreshingCommunityRank { isRefreshingCommunityRank = false }
             return
         }
-        guard !isRefreshingCommunityRank else { return }
+        guard communityRankTask == nil else { return }
         if !force,
            EnergyRefreshPolicy.isFresh(
                lastAttemptAt: lastCommunityRankRefreshAttemptAt,
@@ -942,14 +959,21 @@ final class AppState: ObservableObject {
             return
         }
         isRefreshingCommunityRank = true
-        Task {
-            defer { isRefreshingCommunityRank = false }
+        communityRankTask = Task {
+            defer {
+                communityRankTask = nil
+                isRefreshingCommunityRank = false
+                if pendingKeychainCheck {
+                    pendingKeychainCheck = false
+                    if shouldCheckKeychain { refreshCommunityRank(force: true) }
+                }
+            }
             // Check only when a rank request is due. Recheck the enrollment after
             // the asynchronous wait, before starting the authenticated operation.
             let available = await Task.detached(priority: .utility) {
                 TeamSyncCredentialStorageAvailability.isAvailable
             }.value
-            guard teamSyncState?.devicePublicID == device else { return }
+            guard !Task.isCancelled, teamSyncState?.devicePublicID == device else { return }
             if credentialStorageAvailable != available { credentialStorageAvailable = available }
             guard available, isCommunitySyncEnrollmentCompatible else {
                 if communityRank != nil { communityRank = nil }
@@ -958,13 +982,23 @@ final class AppState: ObservableObject {
             }
             lastCommunityRankRefreshAttemptAt = now
             do {
+                let recover = shouldCheckKeychain
                 let rank = try await TeamSyncService.live.fetchCommunityRank(
                     serverURL: fixedCommunityServerOrigin.absoluteString,
+                    recoverLocalReadFailure: recover,
                     now: now
                 )
-                guard isCommunitySyncEnrollmentCompatible, teamSyncState?.devicePublicID == device else { return }
+                guard !Task.isCancelled, isCommunitySyncEnrollmentCompatible,
+                      teamSyncState?.devicePublicID == device else { return }
                 communityRank = rank
                 communityRankError = nil
+                if recover, let updated = await TeamSyncService.live.loadState(),
+                   updated.devicePublicID == device, !updated.automaticRetryStopped,
+                   updated.deviceID == teamSyncState?.deviceID, !Task.isCancelled, shouldCheckKeychain {
+                    teamSyncState = updated
+                    teamSyncActionError = nil
+                    configureTeamSyncTimer()
+                }
             } catch let error as TeamSyncProtocolError
                 where error == .operationCancelled {
                 return
