@@ -9,7 +9,7 @@ struct UsageCollectionFileState: Codable, Equatable {
 }
 
 struct UsageCollectionState: Codable, Equatable {
-    var schemaVersion = 3
+    var schemaVersion = 7
     var historyDays: Int
     var includesExperimentalAgentSources: Bool
     var windowDay: String
@@ -197,7 +197,7 @@ enum CollectorPerformanceLogger {
 }
 
 enum UsageCollector {
-    static let codexAccountingRevision = 13
+    static let codexAccountingRevision = 14
 
     private static let timezone = TimeZone(identifier: "Asia/Shanghai") ?? .current
     private static let maxRelevantLineBytes = 1_048_576
@@ -234,6 +234,8 @@ enum UsageCollector {
             return performanceRecorder.measure(source: source, operation: operation)
         }
 
+        let roots = nativeRoots(homeURL: FileManager.default.homeDirectoryForCurrentUser,
+                                includeExperimental: includeExperimentalAgentSources)
         let cacheLoad = loadCache()
         var cache = cacheLoad.cache
         var livePaths = Set<String>()
@@ -251,7 +253,8 @@ enum UsageCollector {
                 modifiedSince: sourceCutoff,
                 databaseURL: AppPaths.codexIncrementalCacheSQLite,
                 forceFullValidation: forceFullValidation,
-                requiresDetailedRecords: !ccSwitch.records.isEmpty
+                requiresDetailedRecords: !ccSwitch.records.isEmpty,
+                roots: roots.codex
             )
             usedIncrementalStore = outcome.usedIncrementalStore
             return outcome.result
@@ -259,7 +262,7 @@ enum UsageCollector {
         var codex = collectedCodex
         codex.source.recalibratedFromRevision = cacheLoad.recalibratedFromRevision
         let claude = measured("Claude Code") {
-            collectClaudeCode(cache: &cache, livePaths: &livePaths, modifiedSince: sourceCutoff)
+            collectClaudeCode(cache: &cache, livePaths: &livePaths, rootURLs: roots.claude, modifiedSince: sourceCutoff)
         }
         let zCode = measured("ZCode") {
             includeExperimentalAgentSources
@@ -359,6 +362,8 @@ enum UsageCollector {
         }
         saveCache(cache)
 
+        let extra = additionalUsage(homeURL: includeExperimentalAgentSources ? FileManager.default.homeDirectoryForCurrentUser : nil,
+                                    cutoff: sourceCutoff, proxy: ccSwitch.records, performanceRecorder: performanceRecorder)
         let nativeRecords = codex.records + claude.records
         let deduped = deduplicateCrossSource(
             nativeRecords: nativeRecords,
@@ -368,7 +373,10 @@ enum UsageCollector {
             ccSwitch.source = sourceInfo(ccSwitch.source, annotatedWith: deduped)
         }
         let records = recordsInHistoryWindow(
-            deduped.records + zCode.records + hermes.records + workBuddy.records + codeBuddy.records + qoder.records + kimi.records + openCode.records + grok.records + qwen.records + cursor.records + cline.records + copilot.records + copilotOTel.records + antigravity.records + droid.records + dsh.records + pi.records + openClaw.records,
+            [deduped.records, zCode.records, hermes.records, workBuddy.records, codeBuddy.records, qoder.records,
+             kimi.records, openCode.records, grok.records, qwen.records, cursor.records, cline.records, copilot.records,
+             copilotOTel.records, antigravity.records, droid.records, dsh.records, pi.records, openClaw.records,
+             extra.keys.sorted().flatMap { extra[$0]?.records ?? [] }].flatMap { $0 },
             historyDays: historyDays,
             now: Date()
         )
@@ -396,7 +404,7 @@ enum UsageCollector {
                 "dsh": dsh.source,
                 "Pi": pi.source,
                 "OpenClaw": openClaw.source
-            ]
+            ].merging(extra.mapValues(\.source)) { current, _ in current }
         )
     }
 
@@ -407,14 +415,12 @@ enum UsageCollector {
         now: Date = Date()
     ) -> UsageCollectionState {
         let cutoff = sourceFileCutoffDate(historyDays: historyDays)
-        var urls = codexHistoryRoots(defaultCodexSessionRoots(homeURL: homeURL))
+        let roots = nativeRoots(homeURL: homeURL, includeExperimental: includeExperimentalAgentSources)
+        var urls = codexHistoryRoots(roots.codex)
             // Ancestor restoration/changes must wake the outer checkpoint even
             // when the active child is unchanged or the parent is outside the window.
             .flatMap { jsonlFiles(under: $0, includeCompressed: true) }
-        urls.append(contentsOf: jsonlFiles(
-            under: homeURL.appendingPathComponent(".claude/projects", isDirectory: true),
-            modifiedSince: cutoff
-        ))
+        urls.append(contentsOf: roots.claude.flatMap { jsonlFiles(under: $0, modifiedSince: cutoff) })
 
         let databases = [
             homeURL.appendingPathComponent(".codex/state_5.sqlite"),
@@ -425,6 +431,9 @@ enum UsageCollector {
 
         if includeExperimentalAgentSources {
             let dshRoot = dshDefaultSessionsRoot(homeURL: homeURL)
+            for (name, files) in additionalFiles(homeURL: homeURL, cutoff: cutoff) {
+                urls.append(contentsOf: ["MiMo Code", "MiniMax Code"].contains(name) ? existingDatabaseFiles(files) : files)
+            }
             urls.append(contentsOf: existingDatabaseFiles([
                 homeURL.appendingPathComponent(".zcode/cli/db/db.sqlite"),
                 homeURL.appendingPathComponent(".hermes/state.db"),
@@ -439,6 +448,7 @@ enum UsageCollector {
                 homeURL.appendingPathComponent(".codebuddy/projects", isDirectory: true),
                 homeURL.appendingPathComponent(".codebuddy/sessions", isDirectory: true),
                 homeURL.appendingPathComponent(".qoder/projects", isDirectory: true),
+                homeURL.appendingPathComponent(".qoder-cn/projects", isDirectory: true),
                 grokBuildDefaultRoot(homeURL: homeURL).appendingPathComponent("sessions", isDirectory: true),
                 qwenCodeDefaultRoot(homeURL: homeURL).appendingPathComponent("usage", isDirectory: true)
             ].flatMap { jsonlFiles(under: $0, modifiedSince: cutoff) })
@@ -447,13 +457,12 @@ enum UsageCollector {
                     .filter { $0.lastPathComponent == "wire.jsonl" }
                     .map { $0.resolvingSymlinksInPath().standardizedFileURL }
             })
-            urls.append(contentsOf: [
-                homeURL.appendingPathComponent(".gemini/antigravity/brain", isDirectory: true),
-                homeURL.appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true),
-                homeURL.appendingPathComponent(".gemini/antigravity-ide/brain", isDirectory: true),
+            let brainRoots = antigravityRoots(homeURL)
+            urls.append(contentsOf: existingDatabaseFiles(generationDatabases(brainRoots, since: cutoff)))
+            urls.append(contentsOf: (brainRoots + [
                 homeURL.appendingPathComponent(".factory/projects", isDirectory: true),
                 dshRoot
-            ].flatMap { usageLogFiles(at: $0, modifiedSince: cutoff) })
+            ]).flatMap { usageLogFiles(at: $0, modifiedSince: cutoff) })
             urls.append(contentsOf: copilotOTelDefaultURLs(homeURL: homeURL)
                 .flatMap { usageLogFiles(at: $0, modifiedSince: cutoff) })
             urls.append(contentsOf: compressedDSHFiles(
@@ -628,7 +637,7 @@ enum UsageCollector {
     static func collectClaudeCodeUsageSnapshot(rootURL: URL, pricing: TokenPriceCatalogCache.Context? = nil) -> UsageSnapshot {
         var cache = CollectorCache()
         var livePaths = Set<String>()
-        let result = collectClaudeCode(cache: &cache, livePaths: &livePaths, rootURL: rootURL, modifiedSince: nil)
+        let result = collectClaudeCode(cache: &cache, livePaths: &livePaths, rootURLs: [rootURL], modifiedSince: nil)
         return aggregate(records: result.records, sources: ["Claude Code": result.source], pricing: pricing)
     }
 
@@ -731,6 +740,7 @@ enum UsageCollector {
     static func collectUsageSnapshotForTests(
         codexRoots: [URL] = [],
         claudeRootURL: URL? = nil,
+        claudeRootURLs: [URL]? = nil,
         ccSwitchDatabaseURL: URL? = nil,
         zCodeDatabaseURL: URL? = nil,
         hermesDatabaseURL: URL? = nil,
@@ -752,6 +762,7 @@ enum UsageCollector {
         dshDiscoverZstdDecoder: Bool = true,
         piSessionsRootURL: URL? = nil,
         openClawRootURLs: [URL]? = nil,
+        additionalHomeURL: URL? = nil,
         includeExperimentalAgentSources: Bool = false,
         historyDays: Int? = nil,
         now: Date = Date(),
@@ -770,8 +781,8 @@ enum UsageCollector {
                 modifiedSince: nil,
                 roots: codexRoots
             )
-        let claude = claudeRootURL.map {
-            collectClaudeCode(cache: &cache, livePaths: &livePaths, rootURL: $0, modifiedSince: nil)
+        let claude = (claudeRootURLs ?? claudeRootURL.map { [$0] }).map {
+            collectClaudeCode(cache: &cache, livePaths: &livePaths, rootURLs: $0, modifiedSince: nil)
         } ?? CollectorResult(records: [], source: SourceInfo(status: "disabled", files: nil, records: 0))
         var ccSwitch = ccSwitchDatabaseURL.map {
             collectCCSwitchProxyUsage(databaseURL: $0)
@@ -810,7 +821,8 @@ enum UsageCollector {
                 ?? CollectorResult(records: [], source: SourceInfo(status: "missing", files: 0, records: 0))
             : CollectorResult(records: [], source: SourceInfo(status: "disabled", files: nil, records: 0))
         let cursor = includeExperimentalAgentSources
-            ? collectCursorUsage(importURL: cursorUsageImportURL)
+            ? cursorUsageImportURL.map { collectCursorUsage(importURL: $0) }
+                ?? CollectorResult(records: [], source: SourceInfo(status: "missing", files: 0, records: 0))
             : CollectorResult(records: [], source: SourceInfo(status: "disabled", files: nil, records: 0))
         let cline = includeExperimentalAgentSources
             ? collectClineUsage(rootURLs: clineRootURLs ?? [], modifiedSince: nil)
@@ -853,7 +865,12 @@ enum UsageCollector {
             proxyRecords: ccSwitch.records
         )
         ccSwitch.source = sourceInfo(ccSwitch.source, annotatedWith: deduped)
-        let allRecords = deduped.records + zCode.records + hermes.records + workBuddy.records + codeBuddy.records + qoder.records + kimi.records + openCode.records + grok.records + qwen.records + cursor.records + cline.records + copilot.records + copilotOTel.records + antigravity.records + droid.records + dsh.records + pi.records + openClaw.records
+        let extra = additionalUsage(homeURL: includeExperimentalAgentSources ? additionalHomeURL : nil,
+                                    cutoff: sourceCutoff, proxy: ccSwitch.records)
+        let allRecords = [deduped.records, zCode.records, hermes.records, workBuddy.records, codeBuddy.records, qoder.records,
+             kimi.records, openCode.records, grok.records, qwen.records, cursor.records, cline.records, copilot.records,
+             copilotOTel.records, antigravity.records, droid.records, dsh.records, pi.records, openClaw.records,
+             extra.keys.sorted().flatMap { extra[$0]?.records ?? [] }].flatMap { $0 }
         let records = historyDays.map {
             recordsInHistoryWindow(allRecords, historyDays: $0, now: now)
         } ?? allRecords
@@ -881,7 +898,7 @@ enum UsageCollector {
                 "dsh": dsh.source,
                 "Pi": pi.source,
                 "OpenClaw": openClaw.source
-            ],
+            ].merging(extra.mapValues(\.source)) { current, _ in current },
             pricing: pricing
         )
     }
@@ -893,7 +910,8 @@ enum UsageCollector {
         databaseURL: URL,
         forceFullValidation: Bool,
         requiresDetailedRecords: Bool,
-        homeURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
+        roots: [URL]? = nil
     ) -> CodexCollectionOutcome {
         func runIncremental() throws -> CollectorResult {
             try collectCodexIncrementally(
@@ -902,7 +920,8 @@ enum UsageCollector {
                 forceFullValidation: forceFullValidation,
                 homeURL: homeURL,
                 requiresDetailedRecords: requiresDetailedRecords,
-                legacyCache: cache
+                legacyCache: cache,
+                roots: roots
             )
         }
 
@@ -925,7 +944,8 @@ enum UsageCollector {
             cache: &cache,
             livePaths: &livePaths,
             modifiedSince: cutoffDate,
-            homeURL: homeURL
+            homeURL: homeURL,
+            roots: roots
         )
         if jsonlResult.source.status == "ok" {
             return CodexCollectionOutcome(result: jsonlResult, usedIncrementalStore: false)
@@ -1116,6 +1136,11 @@ enum UsageCollector {
             stagedPaths.insert(childPath)
         }
 
+        // Old caches could retain a fork baseline after its home was
+        // disabled. Re-evaluate just the forks, once, in this transaction.
+        for childPath in try store.forksNeedingBaselineRefresh() {
+            try stageChild(at: childPath)
+        }
         for parentID in fullyAffectedParentIDs {
             for childPath in try store.childPaths(parentSessionID: parentID) {
                 try stageChild(at: childPath)
@@ -1131,17 +1156,18 @@ enum UsageCollector {
             }
         }
 
+        var liveAnchors = [String: [CodexAnchor]]()
         for stagedPath in try store.stagedScanPaths() {
             guard let item = try store.stagedScan(path: stagedPath) else {
                 throw CodexIncrementalStoreError.sqlite("missing staged scan for \(stagedPath)")
             }
             let parentAnchors: [CodexAnchor]?
             if let parentID = item.scan.parentSessionID {
-                if let pendingParent = try store.stagedAnchors(sessionID: parentID) {
-                    parentAnchors = pendingParent
-                } else {
-                    parentAnchors = try store.anchors(sessionID: parentID)
+                if liveAnchors[parentID] == nil {
+                    liveAnchors[parentID] = try store.activeAnchors(
+                        sessionID: parentID, currentPaths: currentPaths, stagedPaths: stagedPaths)
                 }
+                parentAnchors = liveAnchors[parentID]
             } else {
                 parentAnchors = nil
             }
@@ -1219,8 +1245,12 @@ enum UsageCollector {
         var summaries = [CodexSummaryKey: CodexSummaryAccumulator]()
         var diagnostics = CodexCollectionDiagnostics()
         var sourceRecordCount = 0
-        diagnostics.unresolvedHistory = inventory.incomplete
-        try store.forEachContribution(detailed: requiresDetailedRecords) { contribution in
+        var incomplete = inventory.incomplete
+        let excluded = try mirrorExclusions(history: inventory.history, currentPaths: currentPaths, incomplete: &incomplete) {
+            try store.session(path: $0)?.anchors
+        }
+        diagnostics.unresolvedHistory = incomplete
+        try store.forEachContribution(detailed: requiresDetailedRecords, excluding: excluded) { contribution in
             sourceRecordCount += contribution.recordCount
             diagnostics.add(contribution.diagnostics)
             for record in contribution.records {
@@ -1345,12 +1375,19 @@ enum UsageCollector {
             }
         }
 
+        let excluded = mirrorExclusions(history: inventory.history, currentPaths: Set(scans.map(\.sourcePath)),
+                                        incomplete: &incomplete) { path in
+            scans.first(where: { $0.sourcePath == path }).map { codexAnchors(for: $0) }
+        }
+        if !excluded.isEmpty { scans.removeAll { excluded.contains($0.sourcePath) } }
         let historyPaths = inventory.history
-        let scansBySessionID = Dictionary(
-            scans.map { ($0.canonicalSessionID, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let anchorsBySessionID = scansBySessionID.mapValues(codexAnchors)
+        var anchorsBySessionID = [String: [CodexAnchor]]()
+        for scan in scans {
+            anchorsBySessionID[scan.canonicalSessionID, default: []].append(contentsOf: codexAnchors(for: scan))
+        }
+        for id in anchorsBySessionID.keys {
+            anchorsBySessionID[id]?.sort { $0.timestamp < $1.timestamp }
+        }
         var records: [UsageRecord] = []
         var diagnostics = CodexCollectionDiagnostics()
         diagnostics.unresolvedHistory = incomplete
@@ -1780,8 +1817,8 @@ enum UsageCollector {
     private static func codexHistoryPosition(_ raw: Any?) -> CodexHistoryPosition? {
         guard let raw = raw as? [String: Any],
               let value = raw["thread_id"] as? String, let id = UUID(uuidString: value),
-              let ordinal = strictCodexHistoryInteger(raw["end_ordinal_exclusive"]),
-              let offset = strictCodexHistoryInteger(raw["end_byte_offset"]),
+              let ordinal = strictUsageInteger(raw["end_ordinal_exclusive"]),
+              let offset = strictUsageInteger(raw["end_byte_offset"]),
               ordinal > 0, offset > 0 else { return nil }
         return CodexHistoryPosition(rolloutID: id.uuidString.lowercased(), ordinal: Int64(ordinal), offset: UInt64(offset))
     }
@@ -1865,7 +1902,7 @@ enum UsageCollector {
                 } else { line = pending; pending = Data() }
                 guard line.count <= 2 * 1024 * 1024,
                       let object = try JSONSerialization.jsonObject(with: line) as? [String: Any],
-                      let ordinal = strictCodexHistoryInteger(object["ordinal"]),
+                      let ordinal = strictUsageInteger(object["ordinal"]),
                       Int64(ordinal) == expected else { return nil }
                 expected -= 1
                 let payload = object["payload"] as? [String: Any] ?? [:]
@@ -1896,7 +1933,7 @@ enum UsageCollector {
 
     private static func strictCodexHistoryUsage(_ raw: [String: Any]) -> TokenUsageCounts? {
         func integer(_ key: String) -> Int? {
-            strictCodexHistoryInteger(raw[key])
+            strictUsageInteger(raw[key])
         }
         guard let input = integer("input_tokens"), let output = integer("output_tokens"),
               let cached = integer("cached_input_tokens"), let total = integer("total_tokens"), cached <= input else { return nil }
@@ -1908,7 +1945,7 @@ enum UsageCollector {
         return normalizeCodexUsage(raw)
     }
 
-    private static func strictCodexHistoryInteger(_ raw: Any?) -> Int? {
+    private static func strictUsageInteger(_ raw: Any?) -> Int? {
         guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
               n.int64Value >= 0, n.doubleValue == Double(n.int64Value),
               String(cString: n.objCType) != "d", String(cString: n.objCType) != "f" else { return nil }
@@ -1917,10 +1954,10 @@ enum UsageCollector {
 
     private static func strictCodexContextSentinel(_ info: [String: Any]) -> Bool {
         guard let raw = info["total_token_usage"] as? [String: Any],
-              let window = strictCodexHistoryInteger(info["model_context_window"]), window > 0,
-              strictCodexHistoryInteger(raw["total_tokens"]) == window,
-              ["input_tokens", "output_tokens", "cached_input_tokens"].allSatisfy({ strictCodexHistoryInteger(raw[$0]) == 0 }),
-              raw["reasoning_output_tokens"] == nil || strictCodexHistoryInteger(raw["reasoning_output_tokens"]) == 0 else { return false }
+              let window = strictUsageInteger(info["model_context_window"]), window > 0,
+              strictUsageInteger(raw["total_tokens"]) == window,
+              ["input_tokens", "output_tokens", "cached_input_tokens"].allSatisfy({ strictUsageInteger(raw[$0]) == 0 }),
+              raw["reasoning_output_tokens"] == nil || strictUsageInteger(raw["reasoning_output_tokens"]) == 0 else { return false }
         if info["last_token_usage"] == nil || info["last_token_usage"] is NSNull { return true }
         guard let last = info["last_token_usage"] as? [String: Any] else { return false }
         return strictCodexHistoryUsage(last)?.totalTokens == 0
@@ -1931,7 +1968,23 @@ enum UsageCollector {
             (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
         }.map { $0.resolvingSymlinksInPath() })
         matches = Set(matches.filter { $0.pathExtension != "zst" || !matches.contains($0.deletingPathExtension()) })
-        return matches.count == 1 ? matches.first : nil
+        guard matches.count > 1 else { return matches.first }
+        // Only collapse byte-identical mirrors of the same rollout. Conflicting
+        // or changing copies must continue to quarantine the affected history.
+        let sorted = matches.sorted { $0.path < $1.path }
+        let first = sorted[0]
+        guard let before = fileMetadata(for: first),
+              let digest = fullContentFingerprint(for: first, size: before.size) else { return nil }
+        for path in sorted.dropFirst() {
+            guard path.pathExtension == first.pathExtension,
+                  let info = fileMetadata(for: path), before.size == info.size,
+                  fullContentFingerprint(for: path, size: info.size) == digest,
+                  let after = fileMetadata(for: URL(fileURLWithPath: path.path)),
+                  metadata(info, matches: after) else { return nil }
+        }
+        guard let after = fileMetadata(for: URL(fileURLWithPath: first.path)),
+              metadata(before, matches: after) else { return nil }
+        return first
     }
 
     private static func codexHeader(_ path: URL) -> [String: Any]? {
@@ -1961,16 +2014,67 @@ enum UsageCollector {
 
     private static func codexHistoryRoots(_ roots: [URL]) -> [URL] {
         // Keep archives lookup-only: an explicit live reference is required.
-        roots + roots.filter { $0.lastPathComponent == "sessions" && $0.deletingLastPathComponent().lastPathComponent == ".codex" }
+        roots + roots.filter { $0.lastPathComponent == "sessions" }
             .map { $0.deletingLastPathComponent().appendingPathComponent("archived_sessions", isDirectory: true) }
+            .filter { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true }
+    }
+
+    // Deltas from two samples of the same cumulative stream are not
+    // additive. Prefer the copy containing all of the other observations.
+    // A divergent stream is not safe to upload as an exact correction.
+    private static func mirrorExclusions(
+        history: [String: [URL]], currentPaths: Set<String>, incomplete: inout Bool,
+        anchors: (String) throws -> [CodexAnchor]?
+    ) rethrows -> Set<String> {
+        func contains(_ rich: [CodexAnchor], _ sparse: [CodexAnchor]) -> Bool {
+            var index = 0
+            for point in rich where index < sparse.count {
+                if point == sparse[index] { index += 1 }
+            }
+            return index == sparse.count
+        }
+        var excluded = Set<String>()
+        for copies in history.values where copies.count > 1 {
+            let paths = Set(copies.map { $0.resolvingSymlinksInPath().path }).intersection(currentPaths)
+            guard paths.count > 1 else { continue }
+            var copiesWithUsage = [(String, [CodexAnchor])]()
+            for path in paths.sorted() {
+                if let values = try anchors(path), !values.isEmpty { copiesWithUsage.append((path, values)) }
+            }
+            // After a counter reset a longer stream may end below its prefix.
+            // Any ordered superset must be longest. Equal-length supersets are identical.
+            guard copiesWithUsage.count > 1,
+                  let longest = copiesWithUsage.max(by: { $0.1.count < $1.1.count }) else { continue }
+            var best = longest
+            if !copiesWithUsage.allSatisfy({ $0.0 == longest.0 || contains(longest.1, $0.1) }) {
+                // Keep the existing local estimate for divergent copies and block exact sync.
+                incomplete = true
+                best = copiesWithUsage.max(by: {
+                    ($0.1.last!.usage.totalTokens, $0.1.count) < ($1.1.last!.usage.totalTokens, $1.1.count)
+                }) ?? longest
+            }
+            for (path, _) in copiesWithUsage where path != best.0 {
+                excluded.insert(path)
+            }
+        }
+        return excluded
     }
 
     private static func codexSourceInventory(roots: [URL], cutoff: Date?) -> (paths: [URL], history: [String: [URL]], incomplete: Bool) {
         var history = [String: [URL]]()
-        for path in codexHistoryRoots(roots).flatMap({ jsonlFiles(under: $0, includeCompressed: true) }) {
-            if let id = codexRolloutID(path) { history[id, default: []].append(path) }
+        var initial: [URL] = []
+        // Build both lists in one walk. Old and compressed ancestors are still
+        // addressable but never independently become active usage.
+        let live = Set(roots)
+        for root in codexHistoryRoots(roots) {
+            let isLive = live.contains(root)
+            visitJSONL(under: root, includeCompressed: true) { path, modified in
+                if let id = codexRolloutID(path) { history[id, default: []].append(path) }
+                guard isLive, path.pathExtension == "jsonl" else { return }
+                if let cutoff, let modified, modified < cutoff { return }
+                initial.append(path)
+            }
         }
-        let initial = roots.flatMap { jsonlFiles(under: $0, modifiedSince: cutoff) }
         var pending = initial.map { ($0, 0) }, included = Set<URL>(), incomplete = false
         var ancestry = [URL: URL]()
         while let (path, depth) = pending.popLast() {
@@ -1984,6 +2088,7 @@ enum UsageCollector {
             guard depth < 32, let ancestor = codexAncestor(position.rolloutID, paths: history) else {
                 incomplete = true; continue
             }
+            history[position.rolloutID] = [ancestor]
             pending.append((ancestor, depth + 1))
             ancestry[canonical] = ancestor
         }
@@ -2496,6 +2601,122 @@ enum UsageCollector {
         return false
     }
 
+    // Resolve only local native session stores. Orchestrator databases, login
+    // files, workspace paths and shadow copies are not accounting sources.
+    static func nativeRoots(
+        homeURL: URL, includeExperimental: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (codex: [URL], claude: [URL]) {
+        var codex = defaultCodexSessionRoots(homeURL: homeURL)
+        var claude = [homeURL.appendingPathComponent(".claude/projects", isDirectory: true)]
+        guard includeExperimental else { return (codex, claude) }
+        let home = homeURL.standardizedFileURL.resolvingSymlinksInPath()
+        let fm = FileManager.default
+        func local(_ url: URL) -> Bool {
+            let path = url.standardizedFileURL.path
+            guard path.hasPrefix(home.path + "/") else { return false }
+            return url.resolvingSymlinksInPath().path == path
+        }
+        func location(_ value: String?) -> URL? {
+            guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  raw.utf8.count <= 4096, !raw.contains("\0"), !raw.split(separator: "/").contains(".."),
+                  raw.hasPrefix("~/") || raw.hasPrefix("/") else { return nil }
+            let url = raw.hasPrefix("~/") ? home.appendingPathComponent(String(raw.dropFirst(2)), isDirectory: true)
+                : URL(fileURLWithPath: raw, isDirectory: true)
+            return local(url) ? url.standardizedFileURL : nil
+        }
+        func add(_ driver: String, _ raw: String?) {
+            guard let root = location(raw) else { return }
+            let target = root.appendingPathComponent(driver == "codex" ? "sessions" : "projects", isDirectory: true)
+            guard local(target), (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return }
+            if driver == "codex" {
+                if codex.count < 65 && !codex.contains(target) { codex.append(target) }
+            } else if claude.count < 65 && !claude.contains(target) {
+                claude.append(target)
+            }
+        }
+        func config(_ variable: String, _ fallback: String, _ file: String) -> [String: Any] {
+            guard let file = location(environment[variable] ?? fallback)?.appendingPathComponent(file),
+                  local(file), let attrs = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  attrs.isRegularFile == true, let size = attrs.fileSize, size <= 2 * 1024 * 1024,
+                  let data = try? Data(contentsOf: file), data.count <= 2 * 1024 * 1024,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return [:] }
+            return object
+        }
+
+        add("codex", environment["CODEX_HOME"])
+        add("claude", environment["CLAUDE_CONFIG_DIR"])
+        let t3 = config("T3CODE_HOME", "~/.t3", "userdata/settings.json")
+        if let instances = t3["providerInstances"] as? [String: Any] {
+            for key in instances.keys.sorted() {
+                guard let instance = instances[key] as? [String: Any], instance["enabled"] as? Bool != false else { continue }
+                let driver = instance["driver"] as? String ?? key
+                guard driver == "codex" || driver == "claudeAgent" else { continue }
+                let config = instance["config"] as? [String: Any]
+                let path = nonEmptyString(config?["homePath"] as? String)
+                if path != nil || nonEmptyString(config?["shadowHomePath"] as? String) != nil {
+                    add(driver, path)
+                } else {
+                    let name = driver == "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"
+                    let env = instance["environment"] as? [[String: Any]]
+                    add(driver, env?.last(where: { $0["name"] as? String == name })?["value"] as? String)
+                }
+            }
+        }
+        let agents = config("PASEO_HOME", "~/.paseo", "config.json")["agents"] as? [String: Any]
+        if let providers = agents?["providers"] as? [String: Any] {
+            for key in providers.keys.sorted() {
+                guard let provider = providers[key] as? [String: Any], provider["enabled"] as? Bool != false,
+                      let env = provider["env"] as? [String: Any] else { continue }
+                let driver = provider["extends"] as? String ?? key
+                guard driver == "codex" || driver == "claude" else { continue }
+                add(driver, env[driver == "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] as? String)
+            }
+        }
+        let orca = home.appendingPathComponent("Library/Application Support/orca", isDirectory: true)
+        add("codex", orca.appendingPathComponent("codex-runtime-home/home").path)
+        for (driver, group) in [("codex", "codex-accounts"), ("claude", "claude-profiles")] {
+            let parent = orca.appendingPathComponent(group, isDirectory: true)
+            guard local(parent), let accounts = try? fm.contentsOfDirectory(at: parent,
+                includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for account in accounts.sorted(by: { $0.path < $1.path }).prefix(64) {
+                add(driver, account.appendingPathComponent("home").path)
+            }
+        }
+        // Some Claude Desktop sessions have a native transcript in a nested home.
+        // Never enumerate session content or ingest cumulative audit.jsonl events.
+        let support = home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let desktops = ["Claude", "Claude-3p"].flatMap { app in
+            ["local-agent-mode-sessions", "claude-code-sessions"].map {
+                support.appendingPathComponent(app).appendingPathComponent($0, isDirectory: true)
+            }
+        }
+        func children(_ directory: URL, limit: Int, prefix: String = "") -> [URL] {
+            guard local(directory), let entries = try? fm.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
+            return Array(entries.filter {
+                $0.lastPathComponent.hasPrefix(prefix) &&
+                    (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && local($0)
+            }.sorted { $0.path < $1.path }.prefix(limit))
+        }
+        var remaining = 512
+        accounts: for account in desktops.flatMap({ children($0, limit: 32) }) {
+            for org in children(account, limit: 32) {
+                for session in children(org, limit: remaining, prefix: "local_") {
+                    guard remaining > 0 else { break accounts }
+                    remaining -= 1
+                    let projects = session.appendingPathComponent(".claude/projects", isDirectory: true)
+                    if local(projects), (try? projects.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                       !claude.contains(projects) {
+                        claude.append(projects)
+                    }
+                }
+            }
+        }
+        return (codex, claude)
+    }
+
     private static func defaultCodexSessionRoots(homeURL: URL) -> [URL] {
         // archived_sessions may contain restored historical logs with rewritten timestamps.
         // Only live Codex sessions should count as current usage.
@@ -2507,23 +2728,26 @@ enum UsageCollector {
     private static func collectClaudeCode(
         cache: inout CollectorCache,
         livePaths: inout Set<String>,
-        rootURL: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/projects", isDirectory: true),
+        rootURLs: [URL],
         modifiedSince cutoffDate: Date?
     ) -> CollectorResult {
-        let root = rootURL
-        let paths = jsonlFiles(under: root, modifiedSince: cutoffDate)
+        let paths = Set(rootURLs.flatMap { jsonlFiles(under: $0, modifiedSince: cutoffDate) })
+        // Forks and restored transcripts can repeat one response across files
+        // within a single home. Adding an empty desktop profile must not change totals.
         var records: [UsageRecord] = []
 
         for path in paths.sorted(by: { $0.path < $1.path }) {
             livePaths.insert(path.path)
-            if let cached = cachedRecords(for: path, tool: "Claude Code", cache: cache) {
+            if let cached = cachedRecords(for: path, tool: "Claude Code", cache: cache),
+               cached.allSatisfy({ $0.claudeCompleted != nil }) {
                 records.append(contentsOf: cached)
                 continue
             }
 
             var fileRecords: [UsageRecord] = []
-            var responses = [String: ClaudeUsageCandidate]()
+            // Retain bridges between stream IDs even if the final copy
+            // changes UUID. Cache these copies, then dedupe across all files.
+            var responses = [ClaudeCopyKey: ClaudeUsageCandidate]()
             guard FileManager.default.isReadableFile(atPath: path.path) else { continue }
 
             var lineNumber = 0
@@ -2554,16 +2778,18 @@ enum UsageCollector {
                         usage: usage,
                         hasStopReason: hasStopReason(message["stop_reason"]),
                         lineNumber: lineNumber,
+                        uuid: nonEmptyString(obj["uuid"] as? String),
                         requestID: identity.requestID,
                         responseID: identity.responseID,
                         sessionID: identity.sessionID,
                         sourcePath: path.path
                     )
-                    if let existing = responses[identity.deduplicationKey],
+                    let key = ClaudeCopyKey(primary: identity.deduplicationKey, request: identity.requestID, uuid: candidate.uuid)
+                    if let existing = responses[key],
                        !candidate.isPreferred(over: existing) {
                         return
                     }
-                    responses[identity.deduplicationKey] = candidate
+                    responses[key] = candidate
                 }
             }
             fileRecords = responses.values.map(\.record)
@@ -2571,6 +2797,61 @@ enum UsageCollector {
             updateCache(path: path, tool: "Claude Code", records: fileRecords, cache: &cache)
         }
 
+        if records.count > 1 {
+            // A stream may acquire its response ID only on the last line.
+            // Only bridge weaker identifiers with a single observed target.
+            var aliases = [String: String]()
+            func link(_ key: String, _ target: String) {
+                if let previous = aliases[key], previous != target { aliases[key] = "" }
+                else { aliases[key] = target }
+            }
+            func resolve(_ key: String?) -> String? {
+                guard let key, let target = aliases[key], !target.isEmpty else { return nil }
+                return target
+            }
+            if records.contains(where: { $0.responseID == nil }) {
+                for record in records {
+                    if let response = record.responseID {
+                        if let request = record.requestID { link("request:" + request, "response:" + response) }
+                        if let uuid = record.claudeUUID { link("uuid:" + uuid, "response:" + response) }
+                    }
+                    if let uuid = record.claudeUUID, let request = record.requestID {
+                        link("uuid-request:" + uuid, "request:" + request)
+                    }
+                }
+                // Resolve request-only fragments through a unique UUID bridge
+                // even when the final response no longer carries a request ID.
+                for record in records {
+                    guard let uuid = record.claudeUUID, let request = record.requestID,
+                          resolve("uuid-request:" + uuid) == "request:" + request,
+                          let response = resolve("uuid:" + uuid) else { continue }
+                    link("request:" + request, response)
+                }
+            }
+            var indices: [String: Int] = [:]
+            var unique: [UsageRecord] = []
+            for record in records {
+                let uuidKey = record.claudeUUID.map { "uuid:" + $0 }
+                let requestKey = record.requestID.map { "request:" + $0 }
+                    ?? resolve(record.claudeUUID.map { "uuid-request:" + $0 })
+                let key = record.responseID.map { "response:" + $0 }
+                    ?? resolve(uuidKey) ?? resolve(requestKey) ?? requestKey ?? uuidKey
+                if let key, let index = indices[key] {
+                    let previous = unique[index]
+                    let finished = record.claudeCompleted == true
+                    let wasFinished = previous.claudeCompleted == true
+                    let newer = (record.timestamp ?? "", record.lineNumber ?? 0)
+                        > (previous.timestamp ?? "", previous.lineNumber ?? 0)
+                    if finished != wasFinished ? finished : newer {
+                        unique[index] = record
+                    }
+                    continue
+                }
+                if let key { indices[key] = unique.count }
+                unique.append(record)
+            }
+            records = unique
+        }
         return CollectorResult(
             records: records,
             source: SourceInfo(
@@ -2578,7 +2859,7 @@ enum UsageCollector {
                 files: paths.count,
                 records: records.count
             ),
-            inputURLs: paths
+            inputURLs: Array(paths)
         )
     }
 
@@ -3152,12 +3433,13 @@ enum UsageCollector {
         rootURL: URL? = nil,
         modifiedSince cutoffDate: Date?
     ) -> CollectorResult {
-        let root = rootURL ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".qoder/projects", isDirectory: true)
+        let roots = rootURL.map { [$0] } ?? [".qoder/projects", ".qoder-cn/projects"].map {
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent($0, isDirectory: true)
+        }
         return collectClaudeShapedAgentUsage(
             tool: "Qoder",
             source: .qoder,
-            roots: [root],
+            roots: roots,
             modifiedSince: cutoffDate,
             assistantOnly: true,
             inputIncludesCachedTokens: false
@@ -3190,6 +3472,11 @@ enum UsageCollector {
                    role != "assistant",
                    type != "assistant",
                    type != "assistant_message" {
+                    return
+                }
+                let kind = type?.lowercased() ?? ""
+                if (kind.contains("session") && kind.contains("summary")) ||
+                    ["cumulative", "isCumulative", "is_cumulative"].contains(where: { object[$0] as? Bool == true }) {
                     return
                 }
                 guard let temporal = usageTemporalInfo(from: object),
@@ -3258,6 +3545,7 @@ enum UsageCollector {
     ) -> [URL] {
         [
             homeURL.appendingPathComponent(".kimi-code", isDirectory: true),
+            homeURL.appendingPathComponent(".kimi", isDirectory: true),
             homeURL.appendingPathComponent(
                 "Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home",
                 isDirectory: true
@@ -3284,6 +3572,7 @@ enum UsageCollector {
             let sessions = root.appendingPathComponent("sessions", isDirectory: true)
             let rootFiles = jsonlFiles(under: sessions, modifiedSince: cutoffDate)
                 .filter { $0.lastPathComponent == "wire.jsonl" }
+            guard !rootFiles.isEmpty else { continue }
             let fallbackModel = kimiCodeDefaultModel(rootURL: root)
             for candidate in rootFiles {
                 let file = candidate.resolvingSymlinksInPath().standardizedFileURL
@@ -3397,6 +3686,7 @@ enum UsageCollector {
 
     private static func kimiCodeModelAlias(_ value: String?) -> String? {
         guard let value = nonEmptyString(value) else { return nil }
+        if UsageModelPrivacy.isPath(value) { return UsageModelPrivacy.redacted }
         return nonEmptyString(value.split(separator: "/").last.map(String.init))
     }
 
@@ -3499,7 +3789,228 @@ enum UsageCollector {
         )
     }
 
+    // Keep discovery identical for the warm-refresh checkpoint and for parsing.
+    // Do not recurse into project files, task attachments, or arbitrary databases.
+    private static let taskExtensions = ["Roo Code": "rooveterinaryinc.roo-cline", "Kilo Code": "kilocode.kilo-code"]
+    private static let ideNames = ["Code", "Code - Insiders", "Cursor", "CodeBuddy", "Windsurf", "VSCodium", "Trae", "Trae CN"]
+
+    private static func additionalFiles(homeURL: URL, cutoff: Date?) -> [String: [URL]] {
+        let home = homeURL.standardizedFileURL.resolvingSymlinksInPath()
+        let fm = FileManager.default
+        func regular(_ url: URL, recent: Bool = true) -> Bool {
+            guard let meta = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  meta.isRegularFile == true, url.resolvingSymlinksInPath().path == url.path else { return false }
+            if recent, let cutoff, let modified = meta.contentModificationDate, modified < cutoff { return false }
+            return true
+        }
+        func children(_ directory: URL) -> [URL] {
+            guard fm.fileExists(atPath: directory.path),
+                  directory.resolvingSymlinksInPath().path == directory.path else { return [] }
+            // Preserve the spelling of the validated parent. Foundation may
+            // expand a system alias when returning directory URLs.
+            return ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+                .filter { !$0.hasPrefix(".") }.map { directory.appendingPathComponent($0) }
+        }
+        var files: [String: [URL]] = [:]
+        let gemini = children(home.appendingPathComponent(".gemini/tmp")).flatMap {
+            children($0.appendingPathComponent("chats"))
+        }
+        files["Gemini CLI"] = gemini.filter {
+            $0.lastPathComponent.hasPrefix("session-") && ["json", "jsonl"].contains($0.pathExtension) && regular($0)
+        }.sorted { ($0.pathExtension, $0.path) < ($1.pathExtension, $1.path) }
+        let databases = [
+            "MiMo Code": [".local/share/mimocode/mimocode.db", "Library/Application Support/mimocode/mimocode.db",
+                          ".mimocode_home/data/mimocode.db"],
+            "MiniMax Code": [".minimax/v2/sqlite/runtime-state.sqlite"]
+        ]
+        for (name, paths) in databases {
+            files[name] = paths.map { home.appendingPathComponent($0) }.filter { regular($0, recent: false) }
+        }
+        let support = home.appendingPathComponent("Library/Application Support")
+        for (name, ext) in taskExtensions {
+            files[name] = ideNames.flatMap { ide in
+                children(support.appendingPathComponent("\(ide)/User/globalStorage/\(ext)/tasks"))
+            }.map { $0.appendingPathComponent("ui_messages.json") }.filter { regular($0) }.sorted { $0.path < $1.path }
+        }
+        return files
+    }
+
+    private static func additionalUsage(homeURL: URL?, cutoff: Date?, proxy: [UsageRecord],
+                                        performanceRecorder: CollectorPerformanceRecorder? = nil) -> [String: CollectorResult] {
+        guard let homeURL else { return [:] }
+        let files = additionalFiles(homeURL: homeURL, cutoff: cutoff)
+        var results: [String: CollectorResult] = [:]
+        for (name, urls) in files {
+            func collect() -> CollectorResult {
+                if taskExtensions[name] != nil {
+                    return collectClineUsage(tool: name, rootURLs: urls, modifiedSince: cutoff)
+                } else if name == "Gemini CLI" {
+                    return collectGeminiCLI(files: urls, proxy: proxy)
+                }
+                return collectLedger(tool: name, files: urls)
+            }
+            results[name] = performanceRecorder?.measure(source: name, operation: collect) ?? collect()
+        }
+        return results
+    }
+
+    private static func additionalResult(_ rows: [UsageRecord], files: [URL], failure: String? = nil) -> CollectorResult {
+        let status = !rows.isEmpty ? "ok" : failure ?? (files.isEmpty ? "missing" : "missing_valid_rows")
+        return CollectorResult(records: rows, source: SourceInfo(status: status, files: files.count, records: rows.count),
+                               inputURLs: files)
+    }
+
+    private static func exactCounter(_ value: Any?) -> Int? {
+        guard let n = strictUsageInteger(value), n <= 9_000_000_000_000_000 else { return nil }
+        return n
+    }
+
+    private static func collectGeminiCLI(files: [URL], proxy: [UsageRecord]) -> CollectorResult {
+        var unique: [String: UsageRecord] = [:]
+        for file in files {
+            var session: String?
+            var messages: [String: [String: Any]] = [:]
+            func accept(_ packet: [String: Any]) {
+                guard let id = nonEmptyString(packet["id"] as? String) else {
+                    if let value = packet["sessionId"] as? String { session = nonEmptyString(value) }
+                    return
+                }
+                guard packet["type"] as? String == "gemini" || messages[id] != nil else { return }
+                for key in ["type", "model", "timestamp", "tokens"] {
+                    if let value = packet[key] { messages[id, default: [:]][key] = value }
+                }
+            }
+            if file.pathExtension == "json" {
+                guard let meta = fileMetadata(for: file), meta.size <= 16 * 1024 * 1024,
+                      let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let list = object["messages"] as? [[String: Any]] else { continue }
+                session = nonEmptyString(object["sessionId"] as? String)
+                list.forEach(accept)
+            } else {
+                try? forEachLine(in: file, matchingAny: ["\"sessionId\"", "\"id\""]) { line in
+                    if let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
+                        accept(obj)
+                    }
+                }
+            }
+            guard let session else { continue }
+            for (id, msg) in messages {
+                guard msg["type"] as? String == "gemini", let model = msg["model"] as? String, modelKey(model) != "unknown",
+                      let time = msg["timestamp"] as? String, let date = parseISO(time),
+                      let tokens = msg["tokens"] as? [String: Any],
+                      let input = exactCounter(tokens["input"]), let out = exactCounter(tokens["output"]),
+                      let cache = exactCounter(tokens["cached"] ?? 0), cache <= input,
+                      let thoughts = exactCounter(tokens["thoughts"] ?? 0), let tool = exactCounter(tokens["tool"] ?? 0),
+                      let total = exactCounter(tokens["total"]), total > 0, total == input + out + thoughts + tool
+                else { continue }
+                let day = dayFormatter.string(from: date)
+                let usage = canonicalUsageCounts(rawInputTokens: input + tool, outputTokens: out + thoughts,
+                    cacheReadInputTokens: cache, reasoningOutputTokens: thoughts, inputIncludesCachedTokens: true)
+                unique[session + "|" + id] = UsageRecord(date: day, timestamp: time, timestampEpoch: date.timeIntervalSince1970,
+                    tool: "Gemini CLI", model: modelKey(model), usage: usage, source: .geminiCLI,
+                    requestID: id, sessionID: session, sourcePath: file.path)
+            }
+        }
+        // A CLI message ID is local. Use each matching proxy event only once,
+        // so a separate direct request that day is still counted.
+        func signature(_ row: UsageRecord) -> String {
+            let u = row.usage
+            return [row.date, canonicalModel(row.model), String(u.inputTokens), String(u.outputTokens),
+                    String(u.cacheReadInputTokens), String(u.cacheCreationInputTokens)].joined(separator: "|")
+        }
+        var proxyTimes = [String: [TimeInterval]]()
+        for row in proxy where row.tool == "Gemini via CC Switch" {
+            guard let iso = row.timestamp, let date = parseISO(iso) else { continue }
+            proxyTimes[signature(row), default: []].append(date.timeIntervalSince1970)
+        }
+        // The proxy query is ordered by creation time. Walk both lists backwards.
+        let ordered = unique.keys.sorted().compactMap { unique[$0] }.sorted { ($0.timestampEpoch ?? 0) > ($1.timestampEpoch ?? 0) }
+        let records = ordered.filter { row in
+            guard !proxyTimes.isEmpty, let time = row.timestampEpoch else { return true }
+            let key = signature(row)
+            while let candidate = proxyTimes[key]?.last, candidate > time + 120 { proxyTimes[key]?.removeLast() }
+            guard let candidate = proxyTimes[key]?.last, candidate >= time - 120 else { return true }
+            proxyTimes[key]?.removeLast()
+            return false
+        }
+        return additionalResult(records, files: files, failure: records.count < unique.count ? "covered_by_proxy" : nil)
+    }
+
+    // Select accounting fields only. Message contents and prompts stay out of
+    // the SQLite projection, the collector cache and the sync payload.
+    private static func ledgerQuery(tool: String, database: URL) -> String? {
+        if tool == "MiMo Code" {
+            return """
+            SELECT id AS request_id, session_id,
+                   coalesce(json_extract(data,'$.time.completed'),json_extract(data,'$.time.created')) AS ts,
+                   json_extract(data,'$.modelID') AS model, json_extract(data,'$.tokens.input') AS inp,
+                   json_extract(data,'$.tokens.output') AS outp, json_extract(data,'$.tokens.reasoning') AS thoughts,
+                   json_extract(data,'$.tokens.cache.read') AS hit, json_extract(data,'$.tokens.cache.write') AS written,
+                   json_extract(data,'$.tokens.total') AS reported
+            FROM message WHERE json_valid(data) AND json_extract(data,'$.role')='assistant'
+              AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
+              AND coalesce(json_type(data,'$.tokens.cache.read'),'integer')='integer'
+              AND coalesce(json_type(data,'$.tokens.cache.write'),'integer')='integer'
+              AND coalesce(json_type(data,'$.tokens.reasoning'),'integer')='integer'
+            """
+        }
+        guard let info = sqliteJSONRows(database: database, query: "PRAGMA table_info('local_runtime_token_usage')") else {
+            return nil
+        }
+        let columns = Set(info.compactMap { $0["name"] as? String })
+        let id = columns.contains("msg_id") ? "CASE WHEN nullif(msg_id,'') IS NOT NULL THEN 'msg:' || msg_id ELSE 'row:' || id END" : "id"
+        let model = columns.contains("model") ? "model" : "NULL"
+        let reasoning = columns.contains("reasoning_tokens") ? "reasoning_tokens" : "0"
+        let total = columns.contains("raw") ? "CASE WHEN json_valid(raw) THEN json_extract(raw,'$.totalTokens') END" : "NULL"
+        return """
+        SELECT \(id) AS request_id, session_id, ts, \(model) AS model, input_tokens AS inp, output_tokens AS outp,
+               \(reasoning) AS thoughts, cache_read_tokens AS hit, cache_write_tokens AS written, \(total) AS reported
+        FROM local_runtime_token_usage ORDER BY ts, request_id
+        """
+    }
+
+    private static func collectLedger(tool: String, files: [URL]) -> CollectorResult {
+        var unique: [String: UsageRecord] = [:]
+        var failure: String?
+        for file in files {
+            guard let query = ledgerQuery(tool: tool, database: file),
+                  let rows = sqliteJSONRows(database: file, query: query) else {
+                failure = "schema_unreadable"
+                continue
+            }
+            for row in rows {
+                func counter(_ key: String) -> Int? {
+                    if tool == "MiMo Code", row[key] is NSNull { return 0 }
+                    return exactCounter(row[key])
+                }
+                guard let id = firstNonEmptyString([row["request_id"]]), unique[id] == nil,
+                      let session = firstNonEmptyString([row["session_id"]]),
+                      let epoch = epochSeconds(row["ts"]), epoch > 0, epoch < 253402300800,
+                      let day = dayString(fromEpoch: row["ts"]),
+                      let input = exactCounter(row["inp"]), var output = exactCounter(row["outp"]),
+                      let hit = counter("hit"), let write = counter("written"), let thinking = counter("thoughts")
+                else { continue }
+                let total = exactCounter(row["reported"])
+                guard row["reported"] is NSNull || total != nil else { continue }
+                let base = input + output + hit + write
+                if total == base + thinking || (total == nil && tool == "MiMo Code") { output += thinking }
+                let usage = canonicalUsageCounts(rawInputTokens: input, outputTokens: output,
+                    cacheCreationInputTokens: write, cacheReadInputTokens: hit, reasoningOutputTokens: thinking,
+                    inputIncludesCachedTokens: false)
+                guard thinking <= output, usage.totalTokens > 0, usage.totalTokens <= 9_000_000_000_000_000,
+                      total == nil || total == usage.totalTokens else { continue }
+                unique[id] = UsageRecord(date: day, timestamp: isoString(fromEpoch: row["ts"]), timestampEpoch: epoch,
+                    tool: tool, model: modelKey(row["model"] as? String), usage: usage,
+                    source: tool == "MiMo Code" ? .mimo : .minimax,
+                    requestID: id, sessionID: session, sourcePath: file.path)
+            }
+        }
+        return additionalResult(unique.keys.sorted().compactMap { unique[$0] }, files: files, failure: failure)
+    }
+
     private static func collectClineUsage(
+        tool: String = "Cline",
         rootURLs: [URL]? = nil,
         modifiedSince cutoffDate: Date?
     ) -> CollectorResult {
@@ -3563,7 +4074,7 @@ enum UsageCollector {
                     date: dayFormatter.string(from: date),
                     timestamp: isoFormatterWithFractional.string(from: date),
                     timestampEpoch: timestamp,
-                    tool: "Cline",
+                    tool: tool,
                     model: modelKey(model),
                     usage: usage,
                     costUSD: metrics.cost.map { max(0, $0) },
@@ -3597,6 +4108,12 @@ enum UsageCollector {
                 else {
                     return
                 }
+                if tool != "Cline" {
+                    guard say == "api_req_started",
+                          exactCounter(payload["tokensIn"]) != nil, exactCounter(payload["tokensOut"]) != nil,
+                          exactCounter(payload["cacheReads"] ?? 0) != nil,
+                          exactCounter(payload["cacheWrites"] ?? 0) != nil else { return }
+                }
                 let input = integerValue(payload["tokensIn"] as Any)
                 let output = integerValue(payload["tokensOut"] as Any)
                 let cacheRead = integerValue(payload["cacheReads"] as Any)
@@ -3624,7 +4141,7 @@ enum UsageCollector {
                     date: day,
                     timestamp: isoString(fromEpoch: timestampValue),
                     timestampEpoch: epochSeconds(timestampValue),
-                    tool: "Cline",
+                    tool: tool,
                     model: modelKey(model),
                     usage: usage,
                     costUSD: cost,
@@ -3700,7 +4217,6 @@ enum UsageCollector {
         }
 
         let applicationSupport = homeURL.appendingPathComponent("Library/Application Support", isDirectory: true)
-        let ideNames = ["Code", "Code - Insiders", "Cursor", "CodeBuddy", "Windsurf", "VSCodium", "Trae", "Trae CN"]
         let extensionIDs = ["saoudrizwan.claude-dev", "cline.cline"]
         var roots = [dataRoot]
         for ideName in ideNames {
@@ -4117,17 +4633,179 @@ enum UsageCollector {
         )
     }
 
+    private static func antigravityRoots(_ home: URL) -> [URL] {
+        ["antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp"].map {
+            home.appendingPathComponent(".gemini/\($0)/brain", isDirectory: true)
+        }
+    }
+
+    private static func generationDatabases(_ roots: [URL], since cutoff: Date?) -> [URL] {
+        var results: [URL] = []
+        for root in roots where root.lastPathComponent == "brain" {
+            let dir = root.deletingLastPathComponent().appendingPathComponent("conversations")
+            guard dir.resolvingSymlinksInPath().path == dir.standardizedFileURL.path,
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { continue }
+            for name in names.sorted() where name.hasSuffix(".db") && !name.hasPrefix(".") {
+                let file = dir.appendingPathComponent(name)
+                guard (try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({
+                    $0.isRegularFile == true && $0.isSymbolicLink != true
+                }) == true else { continue }
+                if let cutoff, !existingDatabaseFiles([file]).contains(where: {
+                    (fileMetadata(for: $0)?.modificationTime ?? 0) >= cutoff.timeIntervalSince1970
+                }) { continue }
+                results.append(file)
+            }
+        }
+        return results
+    }
+
+    // Read only the selected accounting and timestamp fields. Skip all other
+    // blocks by length, including large trace and tool metadata.
+    private struct GenerationFields {
+        var numbers: [Int: Int] = [:]
+        var blocks: [Int: Data] = [:]
+
+        static func varint(_ bytes: Data, _ pos: inout Int) -> UInt64? {
+            var n: UInt64 = 0
+            for shift in stride(from: 0, through: 63, by: 7) {
+                guard pos < bytes.endIndex else { return nil }
+                let byte = bytes[pos]
+                pos += 1
+                if shift == 63 && byte > 1 { return nil }
+                n |= UInt64(byte & 127) << shift
+                if byte < 128 { return n }
+            }
+            return nil
+        }
+
+        init?(_ bytes: Data?, keep: Set<Int>) {
+            guard let bytes else { return nil }
+            var pos = bytes.startIndex
+            while pos < bytes.endIndex {
+                guard let tag = Self.varint(bytes, &pos), tag >= 8, tag <= UInt32.max else { return nil }
+                let field = Int(tag >> 3), wire = Int(tag & 7)
+                guard numbers[field] == nil, blocks[field] == nil else { return nil }
+                switch wire {
+                case 0:
+                    guard let value = Self.varint(bytes, &pos) else { return nil }
+                    if keep.contains(field) {
+                        guard let n = Int(exactly: value) else { return nil }
+                        numbers[field] = n
+                    }
+                case 1, 2, 5:
+                    let width = wire == 2 ? Self.varint(bytes, &pos) : UInt64(wire == 1 ? 8 : 4)
+                    guard let width, width <= bytes.endIndex - pos else { return nil }
+                    let end = pos + Int(width)
+                    if keep.contains(field) {
+                        guard wire == 2 else { return nil }
+                        blocks[field] = bytes.subdata(in: pos..<end)
+                    }
+                    pos = end
+                default: return nil
+                }
+            }
+        }
+    }
+
+    private static func generationRecord(
+        _ data: Data, file: URL, index: Int64, firstStep: (Int64) -> Data?
+    ) -> UsageRecord? {
+        guard let envelope = GenerationFields(data, keep: [1, 2]),
+              let chat = GenerationFields(envelope.blocks[1], keep: [4, 9, 19]),
+              let usage = GenerationFields(chat.blocks[4], keep: [2, 3, 4, 5, 9, 10, 11]),
+              usage.blocks.keys.allSatisfy({ $0 == 11 }),
+              let modelData = chat.blocks[19], modelData.count <= 128,
+              let model = String(data: modelData, encoding: .ascii),
+              model.range(of: #"^(?:gemini|claude|gpt|claude-(?:opus|sonnet|haiku))-[0-9][A-Za-z0-9._-]*\z"#,
+                          options: .regularExpression) != nil,
+              let metadata = GenerationFields(chat.blocks[9] ?? Data(), keep: [4]) else { return nil }
+        var stamp = metadata.blocks[4]
+        if stamp == nil && metadata.numbers[4] == nil {
+            // Some builds only record creation time on the first linked step.
+            // Never infer a billing day from file modification time.
+            guard let packed = envelope.blocks[2] else { return nil }
+            var offset = packed.startIndex
+            guard let raw = GenerationFields.varint(packed, &offset), let step = Int64(exactly: raw),
+                  let first = GenerationFields(firstStep(step), keep: [1]) else { return nil }
+            stamp = first.blocks[1]
+        }
+        let timestamp: Date
+        if let raw = metadata.numbers[4], let seconds = epochSeconds(raw), seconds < 253402300800 {
+            timestamp = Date(timeIntervalSince1970: seconds)
+        } else if let time = stamp, let text = String(data: time, encoding: .ascii),
+                  let parsed = parseISO(text) {
+            timestamp = parsed
+        } else if let time = GenerationFields(stamp, keep: [1, 2]), time.blocks.isEmpty,
+                  let sec = time.numbers[1], sec < 253402300800, (time.numbers[2] ?? 0) < 1_000_000_000 {
+            timestamp = Date(timeIntervalSince1970: Double(sec))
+        } else { return nil }
+        guard timestamp.timeIntervalSince1970 >= 1_704_067_200,
+              usage.numbers.values.allSatisfy({ $0 <= 9_000_000_000_000_000 }) else { return nil }
+        let n = usage.numbers
+        let thoughts = n[9] ?? 0, response = n[10] ?? 0
+        let output = n[3] ?? (thoughts + response)
+        guard (n[2] ?? 0) > 0 || output > 0, output >= thoughts,
+              n[10] == nil || output == thoughts + response else { return nil }
+        let counts = canonicalUsageCounts(rawInputTokens: n[2] ?? 0, outputTokens: output,
+            cacheCreationInputTokens: n[4] ?? 0, cacheReadInputTokens: n[5] ?? 0, reasoningOutputTokens: thoughts,
+            inputIncludesCachedTokens: false)
+        guard counts.totalTokens <= 9_000_000_000_000_000 else { return nil }
+        let responseID = usage.blocks[11].flatMap { (1...256).contains($0.count) ? $0.base64EncodedString() : nil }
+        let key = responseID.map { "res:" + $0 } ?? "idx:\(index)"
+        return UsageRecord(date: dayFormatter.string(from: timestamp), timestamp: isoFormatter.string(from: timestamp),
+            timestampEpoch: timestamp.timeIntervalSince1970, tool: "Antigravity", model: model, usage: counts,
+            source: .antigravity, requestID: key, sessionID: file.deletingPathExtension().lastPathComponent,
+            sourcePath: file.path, dataSource: "generation_metadata")
+    }
+
+    private static func generations(_ file: URL) -> [UsageRecord] {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else { return [] }
+        sqlite3_exec(db, "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF", nil, nil, nil)
+        let sql = """
+        SELECT idx, data FROM gen_metadata
+        WHERE typeof(idx) = 'integer' AND idx >= 0 AND typeof(data) = 'blob'
+          AND length(data) BETWEEN 1 AND 4194304 ORDER BY idx
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(statement) }
+        var stepQuery: OpaquePointer?
+        let stepSQL = """
+        SELECT metadata FROM steps WHERE idx = ? AND typeof(metadata) = 'blob'
+          AND length(metadata) BETWEEN 1 AND 524288 LIMIT 1
+        """
+        sqlite3_prepare_v2(db, stepSQL, -1, &stepQuery, nil)
+        defer { sqlite3_finalize(stepQuery) }
+        func firstStep(_ index: Int64) -> Data? {
+            guard let stepQuery, sqlite3_reset(stepQuery) == SQLITE_OK,
+                  sqlite3_bind_int64(stepQuery, 1, index) == SQLITE_OK,
+                  sqlite3_step(stepQuery) == SQLITE_ROW,
+                  let blob = sqlite3_column_blob(stepQuery, 0) else { return nil }
+            return Data(bytes: blob, count: Int(sqlite3_column_bytes(stepQuery, 0)))
+        }
+        var rows: [UsageRecord] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let blob = sqlite3_column_blob(statement, 1) else { continue }
+                let data = Data(bytes: blob, count: Int(sqlite3_column_bytes(statement, 1)))
+                if let record = generationRecord(data, file: file, index: sqlite3_column_int64(statement, 0), firstStep: firstStep) {
+                    rows.append(record)
+                }
+            case SQLITE_DONE: return rows
+            default: return []
+            }
+        }
+    }
+
     private static func collectAntigravityUsage(
         rootURLs: [URL]? = nil,
         modifiedSince cutoffDate: Date?
     ) -> CollectorResult {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let roots = rootURLs ?? [
-            home.appendingPathComponent(".gemini/antigravity/brain", isDirectory: true),
-            home.appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true),
-            home.appendingPathComponent(".gemini/antigravity-ide/brain", isDirectory: true)
-        ]
-        return collectResultUsageJSONL(
+        let roots = rootURLs ?? antigravityRoots(FileManager.default.homeDirectoryForCurrentUser)
+        var result = collectResultUsageJSONL(
             tool: "Antigravity",
             source: .antigravity,
             roots: roots,
@@ -4137,6 +4815,32 @@ enum UsageCollector {
             requireResultLikeRecord: true,
             inputIncludesCachedTokens: true
         )
+        // Step IDs and generation IDs cannot be joined. Preserve a transcript
+        // session in full and use the database only for otherwise absent sessions.
+        var covered = Set(result.records.compactMap(\.sessionID))
+        for row in result.records {
+            guard let path = row.sourcePath else { continue }
+            let logs = URL(fileURLWithPath: path).deletingLastPathComponent()
+            let generated = logs.deletingLastPathComponent()
+            if logs.lastPathComponent == "logs", generated.lastPathComponent == ".system_generated" {
+                covered.insert(generated.deletingLastPathComponent().lastPathComponent)
+            }
+        }
+        var seen = Set<String>()
+        for file in generationDatabases(roots, since: cutoffDate) {
+            let id = file.deletingPathExtension().lastPathComponent
+            guard !covered.contains(id) else { continue }
+            result.inputURLs.append(file)
+            for row in generations(file) {
+                if let key = row.requestID, seen.insert(id + "|" + key).inserted { result.records.append(row) }
+            }
+        }
+        if !result.inputURLs.isEmpty {
+            result.source.files = result.inputURLs.count
+            result.source.records = result.records.count
+            result.source.status = result.records.isEmpty ? "missing_valid_rows" : "ok"
+        }
+        return result
     }
 
     private static func collectDroidUsage(
@@ -4157,6 +4861,42 @@ enum UsageCollector {
         )
     }
 
+    // Antigravity's flat per-step counters exclude cache reads. Gemini API
+    // usageMetadata instead includes them in promptTokenCount. Never mix them.
+    private static func antigravityStep(
+        _ object: [String: Any], file: URL, lineNumber: Int
+    ) -> UsageRecord? {
+        guard object["source"] as? String == "MODEL", object["status"] as? String == "DONE",
+              let step = strictUsageInteger(object["step_index"]),
+              let model = object["model"] as? String, modelKey(model) != "unknown",
+              let created = object["created_at"] as? String, let date = parseISO(created) else { return nil }
+        let usage: TokenUsageCounts
+        if ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"].contains(where: { object[$0] != nil }) {
+            guard let input = exactCounter(object["input_tokens"]),
+                  let output = exactCounter(object["output_tokens"]),
+                  let read = exactCounter(object["cache_read_tokens"]),
+                  let write = exactCounter(object["cache_write_tokens"] ?? 0) else { return nil }
+            usage = canonicalUsageCounts(rawInputTokens: input, outputTokens: output,
+                cacheCreationInputTokens: write, cacheReadInputTokens: read, inputIncludesCachedTokens: false)
+        } else {
+            guard let raw = firstNestedDictionary(in: object, keys: ["usage", "usageMetadata"]),
+                  let counts = portableUsage(from: raw, inputIncludesCachedTokens: true),
+                  counts.cacheCoverageComplete else { return nil }
+            usage = counts
+        }
+        guard usage.totalTokens > 0, usage.totalTokens <= 9_000_000_000_000_000,
+              object["total_tokens"] == nil || strictUsageInteger(object["total_tokens"]) == usage.totalTokens
+        else { return nil }
+        let logs = file.deletingLastPathComponent()
+        let generated = logs.deletingLastPathComponent()
+        guard logs.lastPathComponent == "logs", generated.lastPathComponent == ".system_generated" else { return nil }
+        let session = generated.deletingLastPathComponent().lastPathComponent
+        return UsageRecord(date: dayFormatter.string(from: date), timestamp: created,
+            timestampEpoch: date.timeIntervalSince1970, tool: "Antigravity", model: modelKey(model),
+            usage: usage, source: .antigravity, requestID: "step:\(step)", sessionID: session,
+            sourcePath: file.path, lineNumber: lineNumber, dataSource: "local_transcript_step")
+    }
+
     private static func collectResultUsageJSONL(
         tool: String,
         source: UsageRecordSource,
@@ -4173,11 +4913,20 @@ enum UsageCollector {
         var records: [UsageRecord] = []
         var seen = Set<String>()
 
+        var markers = usageKeys.map { "\"\($0)\"" }
+        if source == .antigravity { markers.append("\"PLANNER_RESPONSE\"") }
         for file in files {
             var lineNumber = 0
-            try? forEachLine(in: file, matchingAny: usageKeys.map { "\"\($0)\"" }) { line in
+            try? forEachLine(in: file, matchingAny: markers) { line in
                 lineNumber += 1
                 guard let object = jsonObject(line) else { return }
+                if source == .antigravity, object["type"] as? String == "PLANNER_RESPONSE" {
+                    guard let step = antigravityStep(object, file: file, lineNumber: lineNumber),
+                          let session = step.sessionID, let id = step.requestID,
+                          seen.insert("planner|\(session)|\(id)").inserted else { return }
+                    records.append(step)
+                    return
+                }
                 let type = firstNonEmptyString([object["type"], object["event"]])?.lowercased() ?? ""
                 if requireResultLikeRecord,
                    !type.contains("result"),
@@ -4193,6 +4942,7 @@ enum UsageCollector {
                         inputIncludesCachedTokens: inputIncludesCachedTokens
                       ),
                       usage.totalTokens > 0,
+                      source != .antigravity || usage.cacheCoverageComplete,
                       let temporal = usageTemporalInfo(from: object)
                 else { return }
 
@@ -4201,9 +4951,14 @@ enum UsageCollector {
                     object["requestId"], object["request_id"], object["id"], object["uuid"],
                     result?["id"]
                 ])
+                let logs = file.deletingLastPathComponent()
+                let generated = logs.deletingLastPathComponent()
+                let parentID = source == .antigravity && logs.lastPathComponent == "logs"
+                    && generated.lastPathComponent == ".system_generated"
+                    ? generated.deletingLastPathComponent().lastPathComponent : nil
                 let sessionID = firstNonEmptyString([
                     object["sessionId"], object["session_id"], result?["sessionId"]
-                ]) ?? file.deletingPathExtension().lastPathComponent
+                ]) ?? parentID ?? file.deletingPathExtension().lastPathComponent
                 let identity = requestID.map { "\(sessionID)|\($0)" }
                     ?? "\(file.path):\(lineNumber)"
                 guard seen.insert(identity).inserted else { return }
@@ -5826,7 +6581,7 @@ enum UsageCollector {
 
     private static func isAgentWorkRecord(_ record: UsageRecord) -> Bool {
         switch record.source {
-        case .nativeCodex, .nativeCodexSQLite, .nativeClaudeCode, .ccSwitchProxy, .zcode, .hermes, .workbuddy, .codebuddy, .qoder, .kimi, .opencode, .grok, .qwen, .cursor, .cline, .copilot, .copilotOTel, .antigravity, .droid, .dsh, .pi, .openclaw:
+        case .nativeCodex, .nativeCodexSQLite, .nativeClaudeCode, .ccSwitchProxy, .zcode, .hermes, .workbuddy, .codebuddy, .qoder, .kimi, .opencode, .grok, .qwen, .cursor, .cline, .geminiCLI, .mimo, .minimax, .copilot, .copilotOTel, .antigravity, .droid, .dsh, .pi, .openclaw:
             return true
         case .unknown:
             return false
@@ -5834,30 +6589,23 @@ enum UsageCollector {
     }
 
     private static func jsonlFiles(under root: URL, modifiedSince cutoffDate: Date? = nil, includeCompressed: Bool = false) -> [URL] {
-        guard FileManager.default.fileExists(atPath: root.path),
-              let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-              )
-        else {
-            return []
+        var files: [URL] = []
+        visitJSONL(under: root, includeCompressed: includeCompressed) { url, modified in
+            if let cutoffDate, let modified, modified < cutoffDate { return }
+            files.append(url)
         }
+        return files
+    }
 
-        return enumerator.compactMap { item in
-            guard let url = item as? URL,
-                  (url.pathExtension == "jsonl" || (includeCompressed && url.lastPathComponent.hasSuffix(".jsonl.zst"))),
-                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
-                  values.isRegularFile == true
-            else {
-                return nil
-            }
-            if let cutoffDate,
-               let modificationDate = values.contentModificationDate,
-               modificationDate < cutoffDate {
-                return nil
-            }
-            return url
+    private static func visitJSONL(under root: URL, includeCompressed: Bool, visit: (URL, Date?) -> Void) {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
+        guard FileManager.default.fileExists(atPath: root.path),
+              let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                                            options: [.skipsHiddenFiles]) else { return }
+        for case let url as URL in enumerator {
+            guard url.pathExtension == "jsonl" || (includeCompressed && url.lastPathComponent.hasSuffix(".jsonl.zst")),
+                  let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            visit(url, values.contentModificationDate)
         }
     }
 
@@ -6500,6 +7248,7 @@ enum UsageCollector {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
         let value = collapsed.isEmpty ? "unknown" : collapsed
+        if UsageModelPrivacy.isPath(value) { return UsageModelPrivacy.redacted }
         let limited = value.unicodeScalars.prefix(128).map(String.init).joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return limited.isEmpty ? "unknown" : limited
@@ -6970,6 +7719,23 @@ private final class CodexIncrementalStore {
         return result
     }
 
+    func forksNeedingBaselineRefresh() throws -> [String] {
+        guard stagingTransactionActive else {
+            throw CodexIncrementalStoreError.sqlite("staging transaction is not active")
+        }
+        try execute("INSERT OR IGNORE INTO cache_meta(key, value) VALUES ('live_fork_baselines', '1')")
+        guard sqlite3_changes(database) > 0 else { return [] }
+        let statement = try prepare("SELECT path FROM codex_sessions WHERE parent_session_id IS NOT NULL")
+        defer { sqlite3_finalize(statement) }
+        var paths: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = columnText(statement, index: 0) else { throw currentError() }
+            paths.append(path)
+        }
+        try checkFinalStep(statement)
+        return paths
+    }
+
     func childPaths(parentSessionID: String) throws -> [String] {
         let statement = try prepare(
             "SELECT path FROM codex_sessions WHERE parent_session_id = ? ORDER BY path"
@@ -7011,20 +7777,24 @@ private final class CodexIncrementalStore {
         return result
     }
 
-    func anchors(sessionID: String) throws -> [CodexAnchor]? {
-        let statement = try prepare(
-            "SELECT anchors FROM codex_sessions WHERE session_id = ? ORDER BY path LIMIT 1"
-        )
-        defer { sqlite3_finalize(statement) }
-        bind(sessionID, to: statement, index: 1)
-        let status = sqlite3_step(statement)
-        if status == SQLITE_DONE { return nil }
-        guard status == SQLITE_ROW,
-              let data = columnData(statement, index: 0)
-        else {
-            throw currentError()
+    // Before commit the old rows are still present. A disabled home or the
+    // previous contents of a rewritten rollout must never seed a child.
+    func activeAnchors(sessionID: String, currentPaths: Set<String>, stagedPaths: Set<String>) throws -> [CodexAnchor] {
+        var byPath = [String: [CodexAnchor]]()
+        for table in ["codex_staged_scans", "codex_staged_sessions", "codex_sessions"] {
+            let statement = try prepare("SELECT path, anchors FROM \(table) WHERE session_id = ? ORDER BY path")
+            defer { sqlite3_finalize(statement) }
+            bind(sessionID, to: statement, index: 1)
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let path = columnText(statement, index: 0),
+                      let data = columnData(statement, index: 1) else { throw currentError() }
+                guard currentPaths.contains(path), byPath[path] == nil,
+                      table != "codex_sessions" || !stagedPaths.contains(path) else { continue }
+                byPath[path] = try decode([CodexAnchor].self, from: data, context: "active anchors")
+            }
+            try checkFinalStep(statement)
         }
-        return try decode([CodexAnchor].self, from: data, context: "anchors")
+        return byPath.keys.sorted().flatMap { byPath[$0] ?? [] }.sorted { $0.timestamp < $1.timestamp }
     }
 
     func session(path: String) throws -> CodexCachedSession? {
@@ -7179,23 +7949,6 @@ private final class CodexIncrementalStore {
         )
     }
 
-    func stagedAnchors(sessionID: String) throws -> [CodexAnchor]? {
-        for table in ["codex_staged_scans", "codex_staged_sessions"] {
-            let statement = try prepare(
-                "SELECT anchors FROM \(table) WHERE session_id = ? ORDER BY path LIMIT 1"
-            )
-            defer { sqlite3_finalize(statement) }
-            bind(sessionID, to: statement, index: 1)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { continue }
-            guard status == SQLITE_ROW,
-                  let data = columnData(statement, index: 0)
-            else { throw currentError() }
-            return try decode([CodexAnchor].self, from: data, context: "staged anchors")
-        }
-        return nil
-    }
-
     func stage(session: CodexCachedSession) throws {
         guard stagingTransactionActive else {
             throw CodexIncrementalStoreError.sqlite("staging transaction is not active")
@@ -7324,12 +8077,12 @@ private final class CodexIncrementalStore {
     }
 
     func forEachContribution(
-        detailed: Bool,
+        detailed: Bool, excluding excluded: Set<String>,
         _ body: (CodexCachedContribution) throws -> Void
     ) throws {
         let statement = try prepare(
             detailed
-                ? "SELECT records, diagnostics, record_count FROM codex_sessions ORDER BY path"
+                ? "SELECT records, diagnostics, record_count, path FROM codex_sessions ORDER BY path"
                 : """
                   SELECT CASE
                       WHEN session_id IN (
@@ -7339,13 +8092,14 @@ private final class CodexIncrementalStore {
                       ELSE COALESCE(summary_records, records)
                     END,
                     diagnostics,
-                    record_count
+                    record_count, path
                   FROM codex_sessions
                   ORDER BY path
                   """
         )
         defer { sqlite3_finalize(statement) }
         while sqlite3_step(statement) == SQLITE_ROW {
+            if !excluded.isEmpty, let path = columnText(statement, index: 3), excluded.contains(path) { continue }
             guard let recordsData = columnData(statement, index: 0),
                   let diagnosticsData = columnData(statement, index: 1)
             else { throw currentError() }
@@ -7478,6 +8232,9 @@ private final class CodexIncrementalStore {
                 diagnostics BLOB NOT NULL
             )
             """
+        )
+        try execute(
+            "CREATE INDEX IF NOT EXISTS codex_staged_sessions_session_id ON codex_staged_sessions(session_id)"
         )
         try execute("PRAGMA user_version = \(Self.schemaVersion)")
     }
@@ -7697,6 +8454,8 @@ private struct UsageRecord: Codable, Equatable {
     var requestID: String? = nil
     var sessionID: String? = nil
     var responseID: String? = nil
+    var claudeUUID: String? = nil
+    var claudeCompleted: Bool? = nil
     var sourcePath: String? = nil
     var lineNumber: Int? = nil
     var dataSource: String? = nil
@@ -7715,6 +8474,8 @@ private struct UsageRecord: Codable, Equatable {
         case requestID
         case sessionID
         case responseID
+        case claudeUUID
+        case claudeCompleted
         case sourcePath
         case lineNumber
         case dataSource
@@ -7771,6 +8532,8 @@ private struct UsageRecord: Codable, Equatable {
         requestID = try container.decodeIfPresent(String.self, forKey: .requestID)
         sessionID = try container.decodeIfPresent(String.self, forKey: .sessionID)
         responseID = try container.decodeIfPresent(String.self, forKey: .responseID)
+        claudeUUID = try container.decodeIfPresent(String.self, forKey: .claudeUUID)
+        claudeCompleted = try container.decodeIfPresent(Bool.self, forKey: .claudeCompleted)
         sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath)
         lineNumber = try container.decodeIfPresent(Int.self, forKey: .lineNumber)
         dataSource = try container.decodeIfPresent(String.self, forKey: .dataSource)
@@ -7795,6 +8558,9 @@ private enum UsageRecordSource: String, Codable, Equatable {
     case qwen
     case cursor
     case cline
+    case geminiCLI
+    case mimo
+    case minimax
     case copilot
     case copilotOTel
     case antigravity
@@ -7814,6 +8580,12 @@ private struct CrossSourceDedupeResult {
     var skippedProxyRecords: Int
 }
 
+private struct ClaudeCopyKey: Hashable {
+    let primary: String
+    let request: String?
+    let uuid: String?
+}
+
 private struct ClaudeIdentity {
     var deduplicationKey: String
     var requestID: String?
@@ -7828,13 +8600,14 @@ private struct ClaudeUsageCandidate {
     var usage: TokenUsageCounts
     var hasStopReason: Bool
     var lineNumber: Int
+    var uuid: String?
     var requestID: String?
     var responseID: String?
     var sessionID: String?
     var sourcePath: String
 
     var record: UsageRecord {
-        UsageRecord(
+        var result = UsageRecord(
             date: date,
             timestamp: timestamp,
             tool: "Claude Code",
@@ -7847,6 +8620,9 @@ private struct ClaudeUsageCandidate {
             sourcePath: sourcePath,
             lineNumber: lineNumber
         )
+        result.claudeUUID = uuid
+        result.claudeCompleted = hasStopReason
+        return result
     }
 
     func isPreferred(over other: ClaudeUsageCandidate) -> Bool {

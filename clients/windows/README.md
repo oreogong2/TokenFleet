@@ -15,6 +15,10 @@ issues a separate one-time code for every device.
 
 - Native Codex JSONL under `%USERPROFILE%\.codex\sessions`.
 - Native Claude Code JSONL under `%USERPROFILE%\.claude\projects`.
+- With experimental sources enabled, native profiles from T3 Code, Paseo, Orca
+  and supported local Claude Desktop sessions also count toward Codex or Claude
+  Code. Shared provider records are deduplicated. See the
+  [supported layouts](../../docs/AGENT_SUPPORT.md) for scope and limitations.
 - ZCode 0.16.5-compatible request usage under
   `%USERPROFILE%\.zcode\cli\db\db.sqlite`. TokenFleet opens the database
   read-only and queries only completed rows from `model_usage`; it never opens
@@ -28,13 +32,17 @@ issues a separate one-time code for every device.
   logged in plaintext and is not put in Windows roaming settings.
 - A Task Scheduler job every six hours, plus `status`, `preview`, `sync`,
   `open-rank`, and `uninstall` commands.
-- Sixteen automatically discovered experimental Agent sources behind one switch
-  that defaults on and can be disabled from the local dashboard or with
+- The dashboard shows local totals for today, this week and the last 365 days
+  (including today, Shanghai time). Today's community rank covers all linked
+  devices and loads separately, so an offline server cannot delay local totals.
+- Twenty-one experimental sources share one switch, including Gemini CLI,
+  MiMo Code, MiniMax Code, Roo Code and the legacy Kilo Code extension. The switch
+  defaults on and can be disabled from the local dashboard or with
   `tokenfleet experimental disable`. Never-configured installs adopt the new
   default; an explicit prior choice is preserved. Automatic experimental history
-  is capped at 180 days.
+  is capped at 365 days.
 - Manual Cursor Usage CSV import. Cursor is never scanned automatically and uses
-  the normal client history window instead of the automatic-source 180-day cap.
+  the normal client history window instead of the automatic-source 365-day cap.
   Copilot OTel remains empty until the user enables its file exporter; accepted
   spans are labeled `Copilot CLI` or `Copilot Chat` according to their source.
 

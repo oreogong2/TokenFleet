@@ -42,6 +42,23 @@ enum TeamSyncManualRetryPolicy {
     }
 }
 
+extension TeamSyncPersistentState {
+    // v1 persisted the localized text, with the same terminal reason for a
+    // local read failure and a server rejection. Only recognize the former.
+    var stoppedOnLocalKeychainRead: Bool {
+        guard automaticRetryStopped, terminalReason == .credentials,
+              retryPolicyVersion == 1, let lastError else { return false }
+        switch lastError {
+        case "无法从钥匙串读取设备凭证，请重新连接。",
+             "無法從鑰匙圈讀取裝置憑證，請重新連線。",
+             "The device credential could not be read from Keychain. Reconnect the device.":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 actor TeamSyncService {
     static let live = TeamSyncService(
         httpClient: URLSessionTeamSyncHTTPClient(),
@@ -60,6 +77,7 @@ actor TeamSyncService {
     private let machineFingerprint: @Sendable () throws -> String
     private let requestClock: @Sendable () -> Date
     private var operationEpoch: UInt64 = 0
+    private var enrollmentInProgress = false
     private var activeOperationID: UUID?
 
     init(
@@ -128,6 +146,8 @@ actor TeamSyncService {
         defer { finishOperation(operation) }
         let normalizedServerURL = try TeamSyncProtocol.normalizedServerURL(rawServerURL).absoluteString
         let previousState = try machineState()
+        enrollmentInProgress = true
+        defer { enrollmentInProgress = false }
         let devicePublicID = previousState.flatMap {
             TeamSyncCredentialValidation.canonicalDevicePublicID($0.devicePublicID)
         } ?? UUID().uuidString.lowercased()
@@ -138,6 +158,26 @@ actor TeamSyncService {
             appVersion: appVersion,
             machineFingerprint: try currentMachineFingerprint()
         )
+        // Enrollment consumes a one-time code and can rotate the server
+        // secret. Check storage and prepare rollback before sending the code.
+        try credentialStore.checkEnrollmentStorage()
+        var previousBinding: (serverURL: String, deviceID: String, secret: String)?
+        if let previousState, let previousDeviceID = previousState.deviceID,
+           TeamSyncCredentialValidation.canonicalServerOrigin(previousState.serverURL) != nil {
+            do {
+                if let secret = try credentialStore.loadDeviceSecret(
+                    serverURL: previousState.serverURL, deviceID: previousDeviceID
+                ) {
+                    previousBinding = (previousState.serverURL, previousDeviceID, secret)
+                }
+            } catch TeamSyncProtocolError.credentialsUnavailable {
+                // A missing or invalid previous binding is a valid reason to reconnect.
+            } catch let error as TeamSyncProtocolError {
+                throw error
+            } catch {
+                throw TeamSyncProtocolError.credentialStoreTemporarilyUnavailable
+            }
+        }
         let response: TeamSyncHTTPResponse
         do {
             response = try await httpClient.send(request)
@@ -159,17 +199,6 @@ actor TeamSyncService {
               enrollment.signingKeyDerivation == TeamSyncProtocolConfiguration.signingKeyDerivation
         else {
             throw TeamSyncProtocolError.invalidEnrollmentResponse
-        }
-
-        var previousBinding: (serverURL: String, deviceID: String, secret: String)?
-        if let previousState,
-           let previousDeviceID = previousState.deviceID,
-           TeamSyncCredentialValidation.canonicalServerOrigin(previousState.serverURL) != nil,
-           let previousSecret = try? credentialStore.loadDeviceSecret(
-               serverURL: previousState.serverURL,
-               deviceID: previousDeviceID
-           ) {
-            previousBinding = (previousState.serverURL, previousDeviceID, previousSecret)
         }
 
         do {
@@ -220,6 +249,7 @@ actor TeamSyncService {
 
     func fetchCommunityRank(
         serverURL rawServerURL: String,
+        recoverLocalReadFailure: Bool = false,
         now: Date = Date()
     ) async throws -> TeamSyncCommunityRank {
         guard credentialStore.isAvailable else {
@@ -237,6 +267,7 @@ actor TeamSyncService {
         guard state.serverURL == normalizedServerURL else {
             throw TeamSyncProtocolError.reconnectRequired
         }
+        guard !enrollmentInProgress else { throw TeamSyncProtocolError.operationInProgress }
         let deviceSecret: String
         do {
             guard let storedSecret = try credentialStore.loadDeviceSecret(
@@ -251,6 +282,7 @@ actor TeamSyncService {
         } catch {
             throw TeamSyncProtocolError.credentialStoreTemporarilyUnavailable
         }
+        let epoch = operationEpoch
         let request = try TeamSyncProtocol.communityRankURLRequest(
             serverURL: normalizedServerURL,
             deviceID: deviceID,
@@ -284,6 +316,21 @@ actor TeamSyncService {
         ), rank.isValid else {
             throw TeamSyncProtocolError.invalidCommunityRankResponse
         }
+        // A valid signed /devices/me response proves that the original
+        // Keychain item is readable again and the server accepts this device.
+        // Never revive a server rejection or overwrite a concurrent change.
+        if recoverLocalReadFailure, state.stoppedOnLocalKeychainRead,
+           !Task.isCancelled, operationEpoch == epoch, activeOperationID == nil,
+           currentState == state, try currentMachineFingerprint() == state.machineFingerprint {
+            var recovered = state
+            recovered.automaticRetryStopped = false
+            recovered.terminalReason = nil
+            recovered.lastError = nil
+            recovered.failureCount = 0
+            recovered.nextAttemptAt = nil
+            do { try stateStore.save(recovered) }
+            catch { throw TeamSyncProtocolError.stateUnavailable }
+        }
         return rank
     }
 
@@ -306,6 +353,7 @@ actor TeamSyncService {
         guard state.serverURL == normalizedServerURL else {
             throw TeamSyncProtocolError.reconnectRequired
         }
+        guard !enrollmentInProgress else { throw TeamSyncProtocolError.operationInProgress }
         let deviceSecret: String
         do {
             guard let storedSecret = try credentialStore.loadDeviceSecret(
@@ -405,6 +453,7 @@ actor TeamSyncService {
         guard state.serverURL == normalizedServerURL else {
             throw TeamSyncProtocolError.reconnectRequired
         }
+        guard !enrollmentInProgress else { throw TeamSyncProtocolError.operationInProgress }
         let deviceSecret: String
         do {
             guard let storedSecret = try credentialStore.loadDeviceSecret(
@@ -508,9 +557,16 @@ actor TeamSyncService {
                 throw TeamSyncProtocolError.credentialsUnavailable
             }
             let bucketBuild = try TeamSyncProtocol.dailyBucketBuild(snapshot: snapshot)
+            state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
             var pending: [(bucket: TeamSyncDailyBucket, hash: String)] = []
             for bucket in bucketBuild.buckets {
                 if let earliest = state.uploadNotBeforeDate, bucket.date < earliest { continue }
+                // Older releases may have uploaded a path under a different
+                // key. Missing receipts cannot rule that out after re-enrollment.
+                if bucket.model == UsageModelPrivacy.redacted || UsageModelPrivacy.isPath(bucket.model) {
+                    state.lastOmittedIncompleteBucketCount += 1
+                    continue
+                }
                 let hash = try TeamSyncProtocol.contentHash(for: bucket)
                 if force || state.syncedBucketHashes[bucket.naturalKey] != hash {
                     pending.append((bucket, hash))
@@ -520,8 +576,6 @@ actor TeamSyncService {
             // deletion rather than a temporarily unavailable collector. Keep
             // all absent natural keys in the local ledger and never synthesize
             // a tombstone, including during force sync.
-            state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
-
             let generatedAt = TeamSyncProtocol.generatedAt(now)
             for chunkStart in stride(
                 from: 0,

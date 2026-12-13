@@ -5,6 +5,8 @@ import Foundation
 struct CodexCumulativeFixtureCheck {
     static func main() {
         do {
+            try checkProviderHomesAndAntigravity()
+            try checkAdditionalUsage()
             try checkPaginatedHistorySegments()
             try checkConfirmedForkSeeds()
             try checkCumulativeDeduplicationAndCompaction()
@@ -34,6 +36,258 @@ struct CodexCumulativeFixtureCheck {
         }
     }
 
+    private static func checkProviderHomesAndAntigravity() throws {
+        try withFixtureHome("providers") { temporary in
+            let home = temporary.resolvingSymlinksInPath()
+            let time = "2026-12-12T12:00:00Z"
+            func write(_ name: String, _ lines: [String]) throws {
+                let url = home.appendingPathComponent(name)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            }
+            let orca = "Library/Application Support/orca/"
+            let managedCodex = orca + "codex-accounts/a/home"
+            let runtimeCodex = orca + "codex-runtime-home/home"
+            let managedClaude = orca + "claude-profiles/b/home"
+            try write(".t3/userdata/settings.json", [jsonLine(["providerInstances": [
+                "work": ["driver": "codex", "config": ["homePath": "~/work"]],
+                "disabled": ["driver": "codex", "enabled": false, "config": ["homePath": "~/other"]],
+                "shadow": ["driver": "codex", "config": ["shadowHomePath": "~/other"]],
+                "symlink": ["driver": "codex", "config": ["homePath": "~/redirect"]],
+                "escape": ["driver": "codex", "config": ["homePath": "~/work/../other"]]
+            ]])])
+            try write(".paseo/config.json", [jsonLine(["agents": ["providers": [
+                "personal": ["extends": "codex", "env": ["CODEX_HOME": "~/paseo"]],
+                "claude": ["env": ["CLAUDE_CONFIG_DIR": "~/chat"]]
+            ]]])])
+            func session(_ id: Int) -> [String] {
+                [sessionMeta(id: "00000000-0000-4000-8000-00000000000\(id)", timestamp: time),
+                 turnContext(model: "gpt-6.3-astra", timestamp: time),
+                 tokenCount(timestamp: time, cumulative: UsageVector(input: 80, output: 20, cached: 40, reasoning: 0), last: nil)]
+            }
+            try write(".codex/sessions/one.jsonl", session(1))
+            try write("work/sessions/mirror.jsonl", session(1))
+            try write("work/sessions/two.jsonl", session(2))
+            try write("paseo/sessions/three.jsonl", session(3))
+            try write(managedCodex + "/sessions/four.jsonl", session(4))
+            try write(runtimeCodex + "/sessions/mirror.jsonl", session(4))
+            try write("paseo/archived_sessions/old.jsonl", session(5))
+            try write("other/sessions/blocked.jsonl", session(6))
+            try FileManager.default.createSymbolicLink(at: home.appendingPathComponent("redirect"),
+                withDestinationURL: home.appendingPathComponent("other"))
+            let assistant = jsonLine(["type": "assistant", "timestamp": time, "message": [
+                "id": "msg_shared", "model": "claude-test", "stop_reason": "end_turn",
+                "usage": ["input_tokens": 10, "output_tokens": 2]]])
+            try write("chat/projects/one.jsonl", [assistant])
+            try write(managedClaude + "/projects/copy.jsonl", [assistant])
+            let desktop = "Library/Application Support/Claude/local-agent-mode-sessions/user/org/local_1/"
+            try write(desktop + "audit.jsonl", [assistant.replacingOccurrences(of: "msg_shared", with: "audit_only")])
+            let final = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
+                "requestId": "req", "message": ["id": "msg_final", "model": "claude-test", "stop_reason": "end_turn",
+                            "usage": ["input_tokens": 5, "output_tokens": 2]]])
+            let partial = jsonLine(["type": "assistant", "timestamp": "2026-12-12T12:01:00Z",
+                "uuid": "stable-entry", "requestId": "req", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            try write(desktop + ".claude/projects/a/agent.jsonl", [assistant, final])
+            try write(".claude/projects/b/partial.jsonl", [partial, assistant])
+            try write(".claude/projects/another/fork.jsonl", [assistant, final])
+            try write("Library/Application Support/Claude-3p/claude-code-sessions/user/org/local_2/.claude/projects/p/copy.jsonl",
+                      [assistant, final])
+            let off = UsageCollector.nativeRoots(homeURL: home, includeExperimental: false, environment: [:])
+            try expectEqual(off.codex.count + off.claude.count, 2, "extra roots are opt-in")
+            let mainOnly = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: off.claude)
+            try expectEqual(mainOnly.totals.tokens, 19, "merge same-home mirrors and prefer the completed response")
+            try expectEqual(mainOnly.sources["Claude Code"]?.records, 2, "one record per response across files")
+            let empty = home.appendingPathComponent("empty-profile", isDirectory: true)
+            try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+            let withEmpty = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: off.claude + [empty])
+            try expectEqual(withEmpty.totals.tokens, mainOnly.totals.tokens, "empty extra profiles cannot change totals")
+            let roots = UsageCollector.nativeRoots(homeURL: home, includeExperimental: true, environment: [:])
+            try expectEqual(roots.codex.count, 5, "only active, safe native roots")
+            try expectEqual(roots.claude.count, 5, "Paseo, Orca and nested native Claude homes")
+            let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots.codex, claudeRootURLs: roots.claude)
+            try expectEqual(full.totals.tokens, 419, "one count per native session and Claude response")
+            let requestOnly = jsonLine(["type": "assistant", "timestamp": time, "requestId": "request-only",
+                "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            let uuidBridge = jsonLine(["type": "assistant", "timestamp": time, "requestId": "request-only",
+                "uuid": "uuid-bridge", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            let responseOnly = jsonLine(["type": "assistant", "timestamp": time, "uuid": "uuid-bridge",
+                "message": ["model": "claude-test", "id": "result", "stop_reason": "end_turn",
+                            "usage": ["input_tokens": 12]]])
+            for lines in [[requestOnly, uuidBridge, responseOnly], [responseOnly, uuidBridge, requestOnly]] {
+                try write("bridge/a.jsonl", [lines[0]])
+                try write("bridge/b.jsonl", Array(lines.dropFirst()))
+                let joined = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: [home.appendingPathComponent("bridge")])
+                try expectEqual(joined.totals.tokens, 12, "request and final response share one UUID across files")
+            }
+            for _ in 1...2 {
+                let incremental = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots.codex, cacheURL: home.appendingPathComponent("fixture.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+                try expectEqual(incremental.totals.tokens, 400, "cold and warm incremental deduplication")
+            }
+
+            let step: [String: Any] = ["type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                "step_index": 0, "created_at": time, "model": "gemini-4-neon-xhigh",
+                "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50]
+            let other = final.replacingOccurrences(of: "msg_final", with: "msg_other")
+                .replacingOccurrences(of: "stable-entry", with: "other-entry")
+            try write("solo/a.jsonl", [partial, final, other])
+            let solo = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: [home.appendingPathComponent("solo")])
+            try expectEqual(solo.totals.tokens, 14, "enrich UUID without merging distinct response IDs")
+            let bridge = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
+                "message": ["id": "msg_final", "model": "claude-test", "usage": ["input_tokens": 2]]])
+            let earliest = jsonLine(["type": "assistant", "timestamp": time, "uuid": "stable-entry",
+                "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            try write("serial/b.jsonl", [earliest, bridge, final.replacingOccurrences(of: "stable-entry", with: "new")])
+            let serial = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: [home.appendingPathComponent("serial")])
+            try expectEqual(serial.totals.tokens, 7, "an intermediate ID must bridge a change of UUID")
+            let row = ["role": "assistant", "timestamp": time, "model": "qoder-test",
+                       "usage": ["input_tokens": 10, "output_tokens": 2]] as [String: Any]
+            try write("qoder/one.jsonl", [jsonLine(row), jsonLine(row.merging(["type": "session_summary"]) { _, v in v }),
+                jsonLine(row.merging(["isCumulative": true]) { _, v in v })])
+            let qoder = UsageCollector.collectUsageSnapshotForTests(qoderRootURL: home.appendingPathComponent("qoder"),
+                includeExperimentalAgentSources: true)
+            try expectEqual(qoder.totals.tokens, 12, "Qoder ignores cumulative session summaries")
+            let bad: [[String: Any]] = [["status": "RUNNING"], ["source": "SYSTEM"], ["type": "CHECKPOINT"],
+                ["input_tokens": true], ["cache_read_tokens": -1], ["total_tokens": 10], ["model": ""],
+                ["input_tokens": 1.5], ["status": "ERROR"], ["created_at": "invalid"]]
+            let lines = bad.enumerated().map { i, changes in
+                jsonLine(step.merging(["step_index": i + 1]) { _, new in new }.merging(changes) { _, new in new })
+            }
+            let file = "/.system_generated/logs/transcript.jsonl"
+            try write("cli/brain/first" + file, [jsonLine(step)] + lines)
+            try write("ide/brain/first" + file, [jsonLine(step)])
+            try write("ide/brain/second" + file, [jsonLine(step)])
+            // A 62-token generation with thinking already in output, and a
+            // 23-token generation whose first linked step supplies its date.
+            // Ignore replays, placeholders, wrong totals, missing links and corrupt fields.
+            let dbSQL = """
+            CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+            INSERT INTO gen_metadata VALUES
+            (1,X'0a3a22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+            (2,X'0a3a22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+            (3,X'0a3c22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a01154d4f44454c5f504c414345484f4c4445525f4d3136'),
+            (4,X'0a3a22181007180520022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+            (5,X'0AFFFF'),
+            (6,X'FFFFFFFFFFFFFFFFFFFFFFFF01');
+            CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+            INSERT INTO steps VALUES (144,X'0a0608c0eef4d806');
+            INSERT INTO gen_metadata VALUES
+            (7,CAST(X'0a222208101418035a0272324a009a011367656d696e692d342d6e656f6e2d7868696768120390011442e0fa20' || zeroblob(540000) AS BLOB)),
+            (8,X'0a222208101418035a0272334a009a011367656d696e692d342d6e656f6e2d78686967681203029001'),
+            (9,X'0a222208101418035a0272344a009a011367656d696e692d342d6e656f6e2d7868696768120180');
+            """
+            for path in ["cli/conversations/first.db", "cli/conversations/third.db", "ide/conversations/third.db"] {
+                try createDatabase(home.appendingPathComponent(path), dbSQL)
+            }
+            let nested: [String: Any] = ["type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                "step_index": 25, "model": "gemini-4-neon-xhigh", "created_at": time,
+                "usageMetadata": ["promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12]]
+            let generic = nested.merging(["type": "response", "id": "local"]) { _, new in new }
+            let invalid = generic.merging(["usageMetadata": ["promptTokenCount": 10,
+                "candidatesTokenCount": 2, "totalTokenCount": 1000]]) { _, new in new }
+            try write("ide/brain/third" + file, [jsonLine(invalid)])
+            for session in ["first", "second"] {
+                try write("ide/brain/" + session + file, [jsonLine(step), jsonLine(nested), jsonLine(generic),
+                    jsonLine(nested.merging(["status": "RUNNING", "step_index": 26]) { _, new in new }),
+                    jsonLine(nested.merging(["input_tokens": -1, "step_index": 27]) { _, new in new })])
+            }
+            let ag = UsageCollector.collectUsageSnapshotForTests(
+                antigravityRootURLs: ["cli", "ide"].map { home.appendingPathComponent($0 + "/brain") },
+                includeExperimentalAgentSources: true)
+            try expectEqual(ag.totals.tokens, 253, "flat and nested steps, session-local result IDs, database fallback")
+            try expectEqual(ag.sources["Antigravity"]?.records, 8, "deduplicate by session, step and response")
+        }
+    }
+
+    private static func createDatabase(_ url: URL, _ sql: String) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [url.path, sql]
+        try process.run()
+        process.waitUntilExit()
+        try expectEqual(process.terminationStatus, 0, "temporary fixture database")
+    }
+
+    private static func checkAdditionalUsage() throws {
+        try withFixtureHome("common") { temporary in
+            let home = temporary.resolvingSymlinksInPath()
+            let time = "2026-12-12T12:00:00Z"
+            func write(_ name: String, _ text: String) throws {
+                let url = home.appendingPathComponent(name)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try (text + "\n").write(to: url, atomically: true, encoding: .utf8)
+            }
+            let msg: [String: Any] = ["type": "gemini", "id": "a", "timestamp": time,
+                                      "model": "gemini-test", "content": "PRIVATE"]
+            let tokens = ["input": 100, "output": 10, "cached": 40, "thoughts": 2, "tool": 3, "total": 115]
+            let old = msg.merging(["tokens": tokens]) { _, new in new }
+            let more = old.merging(["id": "b"]) { _, new in new }
+            let bad = old.merging(["id": "bad", "tokens": ["input": 5, "output": 1, "total": 5]]) { _, new in new }
+            let user = old.merging(["type": "user", "id": "decoy"]) { _, new in new }
+            let chats = ".gemini/tmp/project/chats/"
+            try write(chats + "session-old.json", jsonLine(["sessionId": "s1", "messages": [old]]))
+            let packets: [[String: Any]] = [["sessionId": "s1"], msg, ["id": "a", "tokens": tokens], more, more, bad, user]
+            try write(chats + "session-new.jsonl", packets.map(jsonLine).joined(separator: "\n"))
+            try write(chats + "other.json", jsonLine(["sessionId": "s2", "messages": [old]]))
+            try expectEqual(UsageCollector.collectUsageSnapshotForTests(additionalHomeURL: home).totals.tokens, 0,
+                            "experimental sources disabled")
+            let cli = UsageCollector.collectUsageSnapshotForTests(additionalHomeURL: home, includeExperimentalAgentSources: true)
+            try expectEqual(cli.totals.tokens, 230, "Gemini JSON and JSONL mirrors with inclusive cache and separate thoughts")
+            try expectEqual(cli.sources["Gemini CLI"]?.files, 2, "session files only")
+            try expectEqual(String(decoding: try JSONEncoder().encode(cli), as: UTF8.self).contains("PRIVATE"), false,
+                            "chat content never becomes part of the aggregate")
+            let proxy = home.appendingPathComponent("proxy.sqlite")
+            try createDatabase(proxy, """
+            CREATE TABLE proxy_request_logs(request_id,app_type,provider_id,model,request_model,pricing_model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_cost_usd,status_code,created_at,data_source);
+            INSERT INTO proxy_request_logs VALUES ('p','gemini','provider','gemini-test',null,null,103,12,40,0,0,200,1797076800,'proxy');
+            """)
+            let overlap = UsageCollector.collectUsageSnapshotForTests(ccSwitchDatabaseURL: proxy, additionalHomeURL: home,
+                                                                      includeExperimentalAgentSources: true)
+            try expectEqual(overlap.sources["Gemini CLI"]?.records, 1, "one direct call remains after matching a proxy event")
+            try expectEqual(overlap.totals.tokens, 230, "one direct and one proxied request, counted once each")
+            let before = UsageCollector.collectionState(historyDays: 180, includeExperimentalAgentSources: true, homeURL: home)
+            for name in [".local/share/mimocode/mimocode.db", "Library/Application Support/mimocode/mimocode.db"] {
+                try createDatabase(home.appendingPathComponent(name), """
+                CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
+                INSERT INTO message VALUES ('m1','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":15,"write":1}}}');
+                INSERT INTO message VALUES ('zero','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":0,"output":0}}');
+                INSERT INTO message VALUES ('bad','two','{"role":"user","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":100,"output":3}}');
+                """)
+            }
+            let ledger = home.appendingPathComponent(".minimax/v2/sqlite/runtime-state.sqlite")
+            try createDatabase(ledger, """
+            CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY,msg_id TEXT,session_id TEXT,ts INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,raw TEXT);
+            INSERT INTO local_runtime_token_usage VALUES
+            (1,'3','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+            (2,'3','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+            (3,NULL,'s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
+            (4,'bad','s2',1797076800070,'mm-test',100,10,5,8,2,'{"totalTokens":1000}');
+            """)
+            let original = try Data(contentsOf: ledger)
+            for ext in ["rooveterinaryinc.roo-cline", "kilocode.kilo-code"] {
+                let payload = jsonLine(["tokensIn": 20, "tokensOut": 2, "cacheReads": 3, "modelId": "m"])
+                let start = jsonLine(["type": "say", "say": "api_req_started", "ts": 1797076800000, "text": payload])
+                let badStart = jsonLine(["type": "say", "say": "api_req_started", "ts": 1797076800100,
+                                         "text": jsonLine(["tokensIn": 20, "tokensOut": -2])])
+                for ide in ["Code", "Cursor"] {
+                    let root = "Library/Application Support/\(ide)/User/globalStorage/\(ext)/tasks/task"
+                    try write(root + "/ui_messages.json", "[\(start),\(badStart)]")
+                    try write(root + "/reports/decoy/ui_messages.json", "[\(start)]")
+                }
+            }
+            let result = UsageCollector.collectUsageSnapshotForTests(additionalHomeURL: home, includeExperimentalAgentSources: true)
+            try expectEqual(result.daily.first?.tools, ["Gemini CLI": 230, "MiMo Code": 31, "MiniMax Code": 245,
+                                                       "Roo Code": 25, "Kilo Code": 25], "exact tool totals across mirrors")
+            try expectEqual(try Data(contentsOf: ledger) == original, true, "ledger remains unchanged")
+            let after = UsageCollector.collectionState(historyDays: 180, includeExperimentalAgentSources: true, homeURL: home)
+            try expectEqual(after.files.count - before.files.count, 7, "checkpoint tracks only recognized ledgers and tasks")
+            let off = UsageCollector.collectionState(historyDays: 180, includeExperimentalAgentSources: false, homeURL: home)
+            try expectEqual(off.files.count, 0, "experimental sources excluded from the checkpoint")
+        }
+    }
+
     private static func checkPaginatedHistorySegments() throws {
         let owner = "00000000-0000-4000-8000-000000000001"
         let next = "00000000-0000-4000-8000-000000000002"
@@ -55,6 +309,123 @@ struct CodexCumulativeFixtureCheck {
             let suffix = owner == physical ? owner : owner + "_" + physical
             let path = try writeSession(home: home, filename: "rollout-2026-11-17T00-00-00-" + suffix + ".jsonl", lines: lines)
             return (path, ["thread_id": physical, "end_ordinal_exclusive": start + items.count, "end_byte_offset": try Data(contentsOf: path).count])
+        }
+        try withFixtureHome("history-default-window") { home in
+            let defaults = try JSONDecoder().decode(TokenStepSettings.self, from: Data("{}".utf8))
+            try expectEqual(defaults.historyDays, 365, "missing settings default to one year")
+            let shorter = try JSONDecoder().decode(TokenStepSettings.self, from: Data(#"{"history_days":30}"#.utf8))
+            try expectEqual(shorter.historyDays, 30, "preserve a saved custom window")
+            let (first, _) = try segment(home, owner, [usage(10, day: "2025-12-12"),
+                usage(25, day: "2025-12-13"), usage(40, day: "2026-12-12")])
+            let now = ISO8601DateFormatter().date(from: "2026-12-12T12:00:00Z")!
+            let window = UsageCollector.collectUsageSnapshotForTests(codexRoots: [first.deletingLastPathComponent()],
+                historyDays: defaults.historyDays, now: now)
+            try expectEqual(window.totals.tokens, 30, "include day 365 and today, exclude day 366")
+        }
+        try withFixtureHome("history-mirrored-parent") { home in
+            let (first, base) = try segment(home, owner, [usage(100)])
+            _ = try segment(home, next, [usage(108)], base: base)
+            let mirror = home.appendingPathComponent("work/sessions", isDirectory: true)
+            try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
+            let twin = mirror.appendingPathComponent(first.lastPathComponent)
+            try FileManager.default.copyItem(at: first, to: twin)
+            let roots = [first.deletingLastPathComponent(), mirror]
+            func samples() -> [UsageSnapshot] {
+                [UsageCollector.collectUsageSnapshotForTests(codexRoots: roots),
+                 UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))]
+            }
+            for snapshot in samples() + samples() {
+                try expectEqual(snapshot.totals.tokens, 108, "byte-identical ancestors are one physical segment")
+                guard snapshot.daily.flatMap({ $0.atomicUsage ?? [] }).allSatisfy(\.breakdownComplete)
+                else { throw FixtureFailure("verified mirrors must not block upload") }
+            }
+            let text = try String(contentsOf: first, encoding: .utf8)
+            let changed = text.replacingOccurrences(of: "100", with: "101")
+            guard text != changed else { throw FixtureFailure("conflict fixture did not change") }
+            try changed.write(to: twin, atomically: true, encoding: .utf8)
+            for snapshot in samples() {
+                guard !snapshot.daily.flatMap({ $0.atomicUsage ?? [] }).contains(where: \.breakdownComplete)
+                else { throw FixtureFailure("conflicting ancestors leaked an exact bucket") }
+            }
+        }
+        try withFixtureHome("history-different-sampling") { home in
+            let (first, _) = try segment(home, owner, [usage(100), usage(120)])
+            let (twin, _) = try segment(home.appendingPathComponent("work"), owner, [usage(100), usage(110), usage(120)])
+            let roots = [first, twin].map { $0.deletingLastPathComponent() }
+            let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots)
+            try expectEqual(full.totals.tokens, 120, "do not add overlapping deltas from different mirrors")
+            for _ in 1...2 {
+                let warm = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+                try expectEqual(warm.totals.tokens, 120, "one contribution per physical rollout")
+            }
+        }
+        try withFixtureHome("history-mirror-counter-reset") { home in
+            let (short, _) = try segment(home, owner, [usage(100)])
+            let (complete, _) = try segment(home.appendingPathComponent("work"), owner, [
+                usage(100), usage(10, day: "2026-11-18"), usage(20, day: "2026-11-19")
+            ])
+            try writeSession(home: home, filename: "independent.jsonl", lines: [
+                sessionMeta(id: next, timestamp: "2026-11-20T10:00:00Z"),
+                turnContext(model: "gpt-5", timestamp: "2026-11-20T10:00:00Z"),
+                usage(7, day: "2026-11-20")
+            ])
+            let roots = [short, complete].map { $0.deletingLastPathComponent() }
+            func incremental() -> UsageSnapshot {
+                UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+            }
+            let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots)
+            let cold = incremental()
+            let scans = UsageCollector.codexFullScanCountForTests(at: complete)
+            let warm = incremental()
+            try expectEqual(UsageCollector.codexFullScanCountForTests(at: complete), scans, "reuse cached reset history")
+            for snapshot in [full, cold, warm] {
+                try expectEqual(snapshot.totals.tokens, 127, "a shorter mirror cannot hide a reset and its tail")
+                try expectEqual(snapshot.sources["Codex"]?.counterResets, 1, "count the reset once")
+                try expectEqual(snapshot.daily.map(\.totalTokens), [100, 10, 10, 7], "preserve the independent day")
+                try expectEqual(snapshot.daily.flatMap { $0.atomicUsage ?? [] }.filter(\.breakdownComplete).count,
+                                4, "all four days remain eligible for sync")
+            }
+            // The short copy now diverges. Neither stream contains all the observations.
+            _ = try segment(home, owner, [usage(100), usage(120, day: "2026-11-18")])
+            for snapshot in [UsageCollector.collectUsageSnapshotForTests(codexRoots: roots), incremental(), incremental()] {
+                guard let first = snapshot.daily.first?.atomicUsage?.first, !first.breakdownComplete
+                else { throw FixtureFailure("divergent mirrors must not produce an exact correction") }
+            }
+        }
+        try withFixtureHome("fork-switch-roots") { home in
+            let child = try writeSession(home: home, filename: "child.jsonl", lines: [
+                sessionMeta(id: "c", timestamp: "2026-11-17T11:00:00Z", parentID: "p"),
+                turnContext(model: "gpt-6-sol", timestamp: "2026-11-17T11:00:00Z"),
+                tokenCount(timestamp: "2026-11-17T11:00:01Z", cumulative: vector(total: 100), last: nil),
+                tokenCount(timestamp: "2026-11-17T11:00:02Z", cumulative: vector(total: 108), last: nil)
+            ])
+            let parent = try writeSession(home: home.appendingPathComponent("other"), filename: "parent.jsonl", lines: [
+                sessionMeta(id: "p", timestamp: "2026-11-17T10:00:00Z"),
+                turnContext(model: "gpt-6-sol", timestamp: "2026-11-17T10:00:00Z"),
+                tokenCount(timestamp: "2026-11-17T10:00:01Z", cumulative: vector(total: 100), last: nil)
+            ])
+            for enabled in [true, false, false, true] {
+                let roots = (enabled ? [child, parent] : [child]).map { $0.deletingLastPathComponent() }
+                let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots)
+                let warm = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+                try expectEqual(full.totals.tokens, 108, "live roots define the fork baseline")
+                try expectEqual(warm.totals.tokens, full.totals.tokens, "disabled parents cannot set a cached baseline")
+            }
+            let db = home.appendingPathComponent("cache.sqlite")
+            // Simulate an old cache where a removed parent left an 8-token child.
+            try createDatabase(db, "DELETE FROM codex_sessions WHERE session_id='p'; DELETE FROM cache_meta WHERE key='live_fork_baselines';")
+            let forkOnly = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                codexRoots: [child.deletingLastPathComponent()], cacheURL: db,
+                ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+            try expectEqual(forkOnly.totals.tokens, 108, "prior cache cannot retain stale parent deductions")
         }
         func compressedCopy(_ path: URL) throws -> URL {
             let raw = try Data(contentsOf: path)

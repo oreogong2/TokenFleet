@@ -122,6 +122,7 @@ protocol TeamSyncStateStoring {
 
 protocol TeamSyncCredentialStoring {
     var isAvailable: Bool { get }
+    func checkEnrollmentStorage() throws
     func saveDeviceSecret(_ secret: String, deviceID: String) throws
     func loadDeviceSecret(deviceID: String) throws -> String?
     func deleteDeviceSecret(deviceID: String) throws
@@ -131,6 +132,10 @@ protocol TeamSyncCredentialStoring {
 }
 
 extension TeamSyncCredentialStoring {
+    func checkEnrollmentStorage() throws {
+        guard isAvailable else { throw TeamSyncProtocolError.secureCredentialStorageUnavailable }
+    }
+
     func saveDeviceSecret(_ secret: String, serverURL: String, deviceID: String) throws {
         try saveDeviceSecret(secret, deviceID: deviceID)
     }

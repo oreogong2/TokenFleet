@@ -265,9 +265,13 @@ struct TokenCard<Content: View>: View {
     var body: some View {
         content
             .padding(16)
-            .background(Color.tokenSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background {
+                // Shadow the card silhouette once, independently of its text and charts.
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.tokenSurface)
+                    .shadow(color: Color.black.opacity(0.035), radius: 10, x: 0, y: 5)
+            }
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.black.opacity(0.07)))
-            .shadow(color: Color.black.opacity(0.035), radius: 10, x: 0, y: 5)
     }
 }
 

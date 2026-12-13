@@ -2,7 +2,7 @@ import {
   PUBLIC_PERIODS,
   isHttpsPublicUrl,
   sanitizePublicFilters,
-} from "./community-contract.js";
+} from "./community-contract.js?v=rank-365-1";
 import { createQrMatrix } from "./qr-code.js";
 import { formatTokenCount, toTokenBigInt } from "./server-adapter.js";
 
@@ -25,8 +25,9 @@ function tokenValue(person) {
 }
 
 function posterCost(cost) {
-  if (!cost || cost.unpriced || !cost.amounts?.length) return "未定价";
-  return cost.amounts.map(({ currency, microunits }) => {
+  if (!cost?.amounts?.length) return "未定价";
+  if (cost.mixedCurrency) return "分币种";
+  return (cost.partiallyUnpriced ? "部分 " : "") + cost.amounts.map(({ currency, microunits }) => {
     const cents = (toTokenBigInt(microunits) + 5000n) / 10000n;
     const whole = cents / 100n;
     const decimal = String(cents % 100n).padStart(2, "0");

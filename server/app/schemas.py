@@ -546,7 +546,7 @@ class UsageDashboardResponse(StrictModel):
     timezone_warning: str | None
 
 
-PublicPeriod = Literal["today", "yesterday", "3d", "7d", "30d", "90d", "all"]
+PublicPeriod = Literal["today", "yesterday", "3d", "7d", "30d", "90d", "365d", "all"]
 PublicMetric = Literal["tokens", "norm", "cost"]
 
 

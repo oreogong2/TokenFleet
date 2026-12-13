@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Source-directory overrides on a developer machine must not leak into fixtures.
+unset CODEX_HOME CLAUDE_CONFIG_DIR PASEO_HOME T3CODE_HOME GEMINI_CLI_HOME KIMI_SHARE_DIR KIMI_CODE_HOME
+unset CLINE_DATA_DIR CLINE_DIR COPILOT_HOME COPILOT_OTEL_FILE_EXPORTER_PATH DSH_HOME PI_CODING_AGENT_SESSION_DIR
+unset PI_CODING_AGENT_DIR OPENCLAW_HOME OPENCLAW_STATE_DIR TOKENTRACKER_GROK_HOME GROK_HOME QWEN_RUNTIME_DIR QWEN_HOME OPENCODE_DATA_DIR
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SWIFT_DIR="$ROOT_DIR/TokenStepSwift"
 TEST_ARCHITECTURE="${TOKENFLEET_SWIFT_TEST_ARCHITECTURE:-$(uname -m)}"
@@ -9,7 +14,7 @@ if [[ "$TEST_ARCHITECTURE" != "arm64" && "$TEST_ARCHITECTURE" != "x86_64" ]]; th
   exit 1
 fi
 SWIFT_TARGET="$TEST_ARCHITECTURE-apple-macos14.0"
-BUILD_DIR="/tmp/tokenstep-codex-cumulative-fixture-$UID-$$"
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tokenstep-codex-cumulative.XXXXXX")"
 OVERLAY_DIR="$BUILD_DIR/vfs-overlay"
 OVERLAY_FILE="$OVERLAY_DIR/overlay.yaml"
 EMPTY_MODULEMAP="$OVERLAY_DIR/empty.modulemap"
@@ -65,7 +70,7 @@ swiftc -D TOKENSTEP_TESTING \
   "$SWIFT_DIR/Tests/Fixtures/CodexCumulativeFixtureCheck.swift" \
   -o "$EXECUTABLE"
 
-"$EXECUTABLE"
+TOKENFLEET_TEST_APP_SUPPORT_ROOT="$BUILD_DIR/app-support" "$EXECUTABLE"
 
 # SwiftPM manifest linking is broken on some CommandLineTools-only machines.
 # The standalone fixture above executes the assertions; this additional pass

@@ -66,7 +66,7 @@ struct HistoryView: View {
                 dimensionPage(
                     title: L("工具消耗"),
                     subtitle: L("按所选时间范围聚合，支持任意数量工具"),
-                    rows: toolRows,
+                    rows: dimensionRows(\.tools, kind: .tool, from: selectedRows),
                     showsToolColor: true,
                     kind: .tool
                 )
@@ -74,7 +74,7 @@ struct HistoryView: View {
                 dimensionPage(
                     title: L("模型消耗"),
                     subtitle: L("按所选时间范围聚合，支持任意数量模型"),
-                    rows: modelRows,
+                    rows: dimensionRows(\.models, kind: .model, from: selectedRows),
                     showsToolColor: false,
                     kind: .model
                 )
@@ -165,18 +165,30 @@ struct HistoryView: View {
         }
     }
 
-    private var activityTitle: String {
-        guard range == .all else { return range.activityTitle }
-        return LFormat("全部历史 · 最近 %d 天活动热力图", wallRows.count)
-    }
-
-    private var trendTitle: String {
-        guard range == .all else { return range.trendTitle }
-        return LFormat("全部历史 · 最近 %d 周 Token 趋势", displayedTrendRows.count)
-    }
-
     private var overview: some View {
-        VStack(spacing: 11) {
+        // Densifying the calendar parses every date. Share one window across
+        // this render, including all weekly slices, without caching across updates.
+        let rows = selectedRows
+        let wallRows = UsageCalendarWindow.contributionRows(from: rows, weeks: range.wallWeeks)
+        let displayedTrendRows = Array(trendRows(from: rows).suffix(range.trendCount))
+        let activityTitle = range == .all
+            ? LFormat("全部历史 · 最近 %d 天活动热力图", wallRows.count) : range.activityTitle
+        let trendTitle = range == .all
+            ? LFormat("全部历史 · 最近 %d 周 Token 趋势", displayedTrendRows.count) : range.trendTitle
+        let toolRows = dimensionRows(\.tools, kind: .tool, from: rows)
+        let modelRows = dimensionRows(\.models, kind: .model, from: rows)
+        let selectedTotal = rows.reduce(0) { $0 + $1.totalTokens }
+        let selectedCost = rows.reduce(0.0) { $0 + $1.cost }
+        let selectedPricingCoverage = pricingCoverage(for: rows)
+        let selectedDailyAverage = rows.isEmpty ? 0 : selectedTotal / rows.count
+        let selectedActiveDays = rows.filter { $0.totalTokens > 0 }.count
+        let goal = appState.settings.dailyGoalTokens
+        let selectedGoalDays = rows.filter { $0.totalTokens >= goal }.count
+        let peak = rows.max { $0.totalTokens < $1.totalTokens }
+        let peakTokenValue = peak.flatMap { $0.totalTokens > 0 ? TokenStepFormat.tokens($0.totalTokens, compact: true) : nil } ?? L("暂无")
+        let peakDayLabel = peak?.date ?? L("暂无峰值")
+
+        return VStack(spacing: 11) {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4), spacing: 7) {
                 HistoryOverviewMetric(label: L("累计 Token"), value: TokenStepFormat.tokens(selectedTotal, compact: true), detail: range.title)
                 HistoryOverviewMetric(
@@ -199,7 +211,7 @@ struct HistoryView: View {
                 ) {
                     ContributionWallView(
                         rows: wallRows,
-                        goal: appState.settings.dailyGoalTokens,
+                        goal: goal,
                         weeks: range.wallWeeks,
                         cellSize: HistoryContributionLayout.cellSize,
                         cellSpacing: HistoryContributionLayout.cellSpacing,
@@ -363,15 +375,11 @@ struct HistoryView: View {
         UsageCalendarWindow.rows(from: appState.snapshot.daily, days: range.days)
     }
 
-    private var wallRows: [DailyUsage] {
-        UsageCalendarWindow.contributionRows(from: selectedRows, weeks: range.wallWeeks)
-    }
-
     /// The 90-day and all-time views promise weekly bars in the confirmed UI.
     /// Aggregate from the most recent accounting day backwards so every full
     /// bar represents seven Asia/Shanghai calendar days; only the oldest bar
     /// may be a partial week.
-    private var trendRows: [DailyUsage] {
+    private func trendRows(from selectedRows: [DailyUsage]) -> [DailyUsage] {
         guard range.usesWeeklyTrend else { return selectedRows }
         var groups: [[DailyUsage]] = []
         var end = selectedRows.count
@@ -381,10 +389,6 @@ struct HistoryView: View {
             end = start
         }
         return groups.reversed().map(aggregateTrendWeek)
-    }
-
-    private var displayedTrendRows: [DailyUsage] {
-        Array(trendRows.suffix(range.trendCount))
     }
 
     private var trendGoal: Int {
@@ -420,16 +424,6 @@ struct HistoryView: View {
         )
     }
 
-    private var selectedTotal: Int { selectedRows.map(\.totalTokens).reduce(0, +) }
-    private var selectedCost: Double { selectedRows.map(\.cost).reduce(0, +) }
-    private var selectedActiveDays: Int { selectedRows.filter { $0.totalTokens > 0 }.count }
-    private var selectedGoalDays: Int {
-        selectedRows.filter { $0.totalTokens >= appState.settings.dailyGoalTokens }.count
-    }
-    private var selectedDailyAverage: Int {
-        guard !selectedRows.isEmpty else { return 0 }
-        return selectedTotal / selectedRows.count
-    }
     private var currentMonthRows: [DailyUsage] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
@@ -440,37 +434,22 @@ struct HistoryView: View {
         )
     }
     private var currentMonthDailyAverage: Int {
-        guard !currentMonthRows.isEmpty else { return 0 }
-        return currentMonthRows.map(\.totalTokens).reduce(0, +) / currentMonthRows.count
+        let rows = currentMonthRows
+        guard !rows.isEmpty else { return 0 }
+        return rows.reduce(0) { $0 + $1.totalTokens } / rows.count
     }
-    private var selectedPricingCoverage: Double? {
+    private func pricingCoverage(for selectedRows: [DailyUsage]) -> Double? {
         guard selectedRows.allSatisfy({ $0.pricedTokens != nil && $0.unpricedTokens != nil }) else { return nil }
         let priced = selectedRows.compactMap(\.pricedTokens).reduce(0, +)
         let unpriced = selectedRows.compactMap(\.unpricedTokens).reduce(0, +)
         guard priced + unpriced > 0 else { return 1 }
         return Double(priced) / Double(priced + unpriced)
     }
-    private var peakDayText: String {
-        guard let row = selectedRows.max(by: { $0.totalTokens < $1.totalTokens }), row.totalTokens > 0 else {
-            return L("暂无峰值")
-        }
-        return LFormat("峰值 %@ · %@", row.date, TokenStepFormat.tokens(row.totalTokens, compact: true))
-    }
-    private var peakTokenValue: String {
-        guard let row = selectedRows.max(by: { $0.totalTokens < $1.totalTokens }), row.totalTokens > 0 else {
-            return L("暂无")
-        }
-        return TokenStepFormat.tokens(row.totalTokens, compact: true)
-    }
-    private var peakDayLabel: String {
-        selectedRows.max(by: { $0.totalTokens < $1.totalTokens })?.date ?? L("暂无峰值")
-    }
-    private var toolRows: [HistoryDimensionRow] { dimensionRows(\.tools, kind: .tool) }
-    private var modelRows: [HistoryDimensionRow] { dimensionRows(\.models, kind: .model) }
 
     private func dimensionRows(
         _ values: KeyPath<DailyUsage, [String: Int]>,
-        kind: HistoryDimensionKind
+        kind: HistoryDimensionKind,
+        from selectedRows: [DailyUsage]
     ) -> [HistoryDimensionRow] {
         var totals: [String: Int] = [:]
         for row in selectedRows {
@@ -496,20 +475,7 @@ struct HistoryView: View {
                     guard matches else { continue }
                     exactTokens += atomic.totalTokens
                     sourceTools.insert(atomic.tool)
-                    let usage = TokenPricingUsage(
-                        inputTokens: atomic.inputTokens,
-                        outputTokens: atomic.outputTokens,
-                        cacheReadTokens: atomic.cacheReadTokens,
-                        cacheWriteTokens: atomic.cacheWriteTokens,
-                        totalTokens: atomic.totalTokens,
-                        breakdownComplete: atomic.breakdownComplete
-                    )
-                    if let estimate = TokenPricingCatalog.estimate(
-                        tool: atomic.tool,
-                        model: atomic.model,
-                        usage: usage,
-                        date: day.date
-                    ) {
+                    if let estimate = appState.historyPricing.estimate(atomic, date: day.date) {
                         cost += estimate.costUSD
                         pricedTokens += estimate.pricedTokens
                         unpricedTokens += estimate.unpricedTokens
@@ -1016,6 +982,7 @@ private struct HistoryToolDetailView: View {
 }
 
 private struct HistoryAtomicModelRow: View {
+    @EnvironmentObject private var appState: AppState
     var model: DailyAtomicUsage
     var date: String
 
@@ -1060,20 +1027,7 @@ private struct HistoryAtomicModelRow: View {
     }
 
     private var costText: String {
-        let usage = TokenPricingUsage(
-            inputTokens: model.inputTokens,
-            outputTokens: model.outputTokens,
-            cacheReadTokens: model.cacheReadTokens,
-            cacheWriteTokens: model.cacheWriteTokens,
-            totalTokens: model.totalTokens,
-            breakdownComplete: model.breakdownComplete
-        )
-        guard let estimate = TokenPricingCatalog.estimate(
-            tool: model.tool,
-            model: model.model,
-            usage: usage,
-            date: date
-        ) else {
+        guard let estimate = appState.historyPricing.estimate(model, date: date) else {
             return L("未定价")
         }
         let amount = TokenStepFormat.money(estimate.costUSD)

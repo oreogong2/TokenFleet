@@ -1,5 +1,24 @@
 import Foundation
 
+enum UsageModelPrivacy {
+    static let redacted = "local-path-model"
+
+    // Match paths from either platform even after a machine migration.
+    // Keep provider-qualified labels (vendor/model) intact.
+    static func isPath(_ value: String) -> Bool {
+        if value.hasPrefix("/") || value.hasPrefix("\\") || value.hasPrefix("~/") || value.hasPrefix("~\\") {
+            return true
+        }
+        if value.hasPrefix("f") || value.hasPrefix("F") {
+            let prefix = value.prefix(6).lowercased()
+            if prefix == "file:/" || prefix == "file:\\" { return true }
+        }
+        guard let first = value.utf8.first, (65...90).contains(first) || (97...122).contains(first) else { return false }
+        let rest = value.utf8.dropFirst()
+        return rest.starts(with: ":/".utf8) || rest.starts(with: ":\\".utf8)
+    }
+}
+
 struct UsageSnapshot: Codable {
     var generatedAt: String?
     var timezone: String?
@@ -937,7 +956,7 @@ struct TokenStepSettings: Codable {
     static let defaults = TokenStepSettings(
         dailyGoalTokens: 100_000_000,
         refreshIntervalSeconds: 300,
-        historyDays: 180,
+        historyDays: 365,
         theme: .green,
         autoUpdateEnabled: true,
         askBeforeDownloadingUpdates: true,

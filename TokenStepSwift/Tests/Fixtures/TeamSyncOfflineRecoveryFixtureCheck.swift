@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 #if TOKENFLEET_IMPORT_APP_MODULE
+import Combine
 @testable import TokenStepSwift
 #endif
 
@@ -38,11 +39,29 @@ private actor OfflineThenRecoveryHTTPClient: TeamSyncHTTPClient {
     }
 }
 
+private struct RankFixtureHTTPClient: TeamSyncHTTPClient {
+    var status = 200
+    var valid = true
+    var cancelBeforeResponse = false
+
+    func send(_ request: URLRequest) async throws -> TeamSyncHTTPResponse {
+        guard request.url?.path == "/api/v1/devices/me/community-rank", request.httpMethod == "GET",
+              request.httpBody == nil, request.value(forHTTPHeaderField: "X-Signature") != nil else {
+            throw FixtureFailure.failed("expected only a signed rank read")
+        }
+        let rank = #"{"public_id":"123e4567-e89b-12d3-a456-426614174000","public_profile_enabled":false,"period":"today","metric":"tokens","total_entries":0}"#
+        if cancelBeforeResponse { withUnsafeCurrentTask { $0?.cancel() } }
+        return TeamSyncHTTPResponse(data: Data((valid ? rank : "{}").utf8), statusCode: status)
+    }
+}
+
 private final class FixtureCredentialStore: TeamSyncCredentialStoring {
     var isAvailable: Bool { true }
     private var values: [String: String]
+    private let unavailable: Bool
 
-    init(values: [String: String]) {
+    init(values: [String: String], unavailable: Bool = false) {
+        self.unavailable = unavailable
         self.values = values
     }
 
@@ -51,7 +70,8 @@ private final class FixtureCredentialStore: TeamSyncCredentialStoring {
     }
 
     func loadDeviceSecret(deviceID: String) throws -> String? {
-        values[deviceID]
+        if unavailable { throw TeamSyncProtocolError.credentialStoreTemporarilyUnavailable }
+        return values[deviceID]
     }
 
     func deleteDeviceSecret(deviceID: String) throws {
@@ -65,6 +85,9 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         do {
             try requireIsolatedAppPaths()
             try await runOfflineRecoveryCheck()
+            #if TOKENFLEET_IMPORT_APP_MODULE
+            try await checkStartupSnapshot()
+            #endif
             print("PASS: team sync offline backoff and recovery preserve local usage")
         } catch {
             fputs("Team sync offline recovery fixture failed: \(error.localizedDescription)\n", stderr)
@@ -110,12 +133,41 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
             )
         )
         let http = OfflineThenRecoveryHTTPClient()
+        let original = try unwrap(stateStore.load(), "Missing enrolled state")
+        let delayed = TeamSyncService(
+            httpClient: http,
+            credentialStore: FixtureCredentialStore(values: [:], unavailable: true),
+            stateStore: stateStore,
+            machineFingerprint: { String(repeating: "a", count: 64) }
+        )
+        do {
+            _ = try await delayed.enroll(serverURL: original.serverURL, enrollmentToken: "fixture-only")
+            throw FixtureFailure.failed("blocked storage consumed an enrollment code")
+        } catch let error as TeamSyncProtocolError {
+            try expect(error == .credentialStoreTemporarilyUnavailable, "blocked re-enrollment was not retryable")
+        }
+        let enrollmentAttempts = await http.requestCount
+        try expect(enrollmentAttempts == 0, "a one-time code left the process before storage was ready")
+        do {
+            _ = try await delayed.synchronize(snapshot: snapshot, serverURL: original.serverURL)
+            throw FixtureFailure.failed("blocked credential read unexpectedly succeeded")
+        } catch let error as TeamSyncProtocolError {
+            try expect(error == .credentialStoreTemporarilyUnavailable, "read timeout was not retryable")
+        }
+        let blocked = try unwrap(stateStore.load(), "Missing state after blocked read")
+        let attempts = await http.requestCount
+        try expect(attempts == 0 && blocked.nextAttemptAt != nil && !blocked.automaticRetryStopped,
+                   "credential wait made a network request or lost automatic retry")
+        try expect(blocked.deviceID == original.deviceID && blocked.lastSyncAt == nil && blocked.syncedBucketHashes.isEmpty,
+                   "blocked read changed enrollment or acknowledged usage")
+        try stateStore.save(original)
         let service = TeamSyncService(
             httpClient: http,
             credentialStore: FixtureCredentialStore(
                 values: ["fixture-server-device": "fixture-device-secret"]
             ),
-            stateStore: stateStore
+            stateStore: stateStore,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         let failureTime = Date(timeIntervalSince1970: 1_786_240_000)
 
@@ -167,6 +219,25 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(recoveredState.lastSyncAt == retryAt, "Recovery time was not persisted")
         try expect(recoveredState.lastLedgerVersion == 7, "Recovery ledger was not persisted")
         try expect(recoveredState.syncedBucketHashes.count == 1, "Recovered bucket was not committed")
+        try await checkLocalKeychainRecovery(stateStore)
+        try checkModelPrivacy()
+        var prior = recoveredState
+        var old = try unwrap(TeamSyncProtocol.dailyBuckets(snapshot: snapshot).first, "Missing bucket")
+        old.model = "/Users/example/private/weights"
+        prior.syncedBucketHashes[old.naturalKey] = "prior-receipt"
+        try stateStore.save(prior)
+        var rebuilt = snapshot
+        rebuilt.daily[0].atomicUsage?[0].model = UsageModelPrivacy.redacted
+        let skipped = try await service.synchronize(snapshot: rebuilt, serverURL: prior.serverURL, force: true)
+        let requests = await http.requestCount
+        try expect(requests == recoveredRequestCount && skipped.lastOmittedIncompleteBucketCount == 1
+            && skipped.syncedBucketHashes == prior.syncedBucketHashes, "Re-uploaded a legacy path under a second key")
+        prior.syncedBucketHashes.removeAll()
+        try stateStore.save(prior)
+        let fresh = try await service.synchronize(snapshot: rebuilt, serverURL: prior.serverURL)
+        let freshRequests = await http.requestCount
+        try expect(freshRequests == recoveredRequestCount && fresh.lastOmittedIncompleteBucketCount == 1
+            && fresh.syncedBucketHashes.isEmpty, "Uploaded a path after losing local receipts")
         let snapshotAfterRecovery = try canonicalJSON(snapshot)
         try expect(
             snapshotAfterRecovery == snapshotBeforeSync,
@@ -176,6 +247,153 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
             !FileManager.default.fileExists(atPath: AppPaths.usageJSON.path),
             "Team sync wrote to the local usage snapshot path"
         )
+    }
+
+    private static func checkLocalKeychainRecovery(_ store: FileTeamSyncStateStore) async throws {
+        let original = try unwrap(store.load(), "Missing synchronized state")
+        var stopped = original
+        stopped.automaticRetryStopped = true
+        stopped.terminalReason = .credentials
+        stopped.failureCount = 1
+        stopped.lastError = TeamSyncProtocolError.credentialsUnavailable.localizedDescription
+        func service(_ http: RankFixtureHTTPClient) -> TeamSyncService {
+            TeamSyncService(
+                httpClient: http,
+                credentialStore: FixtureCredentialStore(values: ["fixture-server-device": "fixture-device-secret"]),
+                stateStore: store,
+                machineFingerprint: { String(repeating: "a", count: 64) }
+            )
+        }
+        try store.save(stopped)
+        for http in [RankFixtureHTTPClient(status: 401), RankFixtureHTTPClient(status: 403),
+                     RankFixtureHTTPClient(valid: false)] {
+            do {
+                _ = try await service(http).fetchCommunityRank(serverURL: stopped.serverURL, recoverLocalReadFailure: true)
+                throw FixtureFailure.failed("invalid rank was accepted")
+            } catch let error as TeamSyncProtocolError {
+                try expect(error == (http.valid ? .httpStatus(http.status) : .invalidCommunityRankResponse),
+                           "unexpected rank error")
+            }
+            try expect(store.load() == stopped, "failed authentication changed the binding or resumed sync")
+        }
+        let live = service(RankFixtureHTTPClient())
+        _ = try await live.fetchCommunityRank(serverURL: stopped.serverURL)
+        try expect(store.load() == stopped, "reading rank while sync is off resumed uploads")
+        let cancelling = service(RankFixtureHTTPClient(cancelBeforeResponse: true))
+        let origin = stopped.serverURL
+        _ = try await Task {
+            try await cancelling.fetchCommunityRank(serverURL: origin, recoverLocalReadFailure: true)
+        }.value
+        try expect(store.load() == stopped, "sync resumed after disabling it during a rank request")
+        for error in [TeamSyncProtocolError.httpStatus(401), .httpStatus(403), .reconnectRequired] {
+            var rejected = stopped
+            rejected.lastError = error.localizedDescription
+            try store.save(rejected)
+            _ = try await live.fetchCommunityRank(serverURL: stopped.serverURL, recoverLocalReadFailure: true)
+            try expect(store.load() == rejected, "rank read overrode a credential rejection")
+        }
+        try store.save(stopped)
+        _ = try await live.fetchCommunityRank(serverURL: stopped.serverURL, recoverLocalReadFailure: true)
+        try expect(store.load() == original, "local read recovery changed prior receipts or failed to resume")
+    }
+
+    #if TOKENFLEET_IMPORT_APP_MODULE
+    @MainActor
+    private static func checkStartupSnapshot() async throws {
+        var pending = PendingTeamUsageSync()
+        pending.enqueue(device: "one", force: true)
+        pending.enqueue(device: "one", force: false)
+        try expect(pending.take(device: "one", busy: true) == nil, "sync ran during collection")
+        try expect(pending.take(device: "one", busy: false) == true, "manual sync request lost")
+        try expect(pending.take(device: "one", busy: false) == nil, "duplicate queued sync")
+        pending.enqueue(device: "one", force: true)
+        try expect(pending.take(device: "two", busy: false) == nil, "request crossed enrollments")
+        pending.enqueue(device: "one", force: false)
+        try expect(pending.deferUntilNextRequest(), "timer lost during source changes")
+        try expect(pending.take(device: "one", busy: false) == nil, "source change triggered an immediate upload")
+        pending.enqueue(device: "one", force: false)
+        try expect(pending.take(device: "one", busy: false) == false, "active sources starved the independent timer")
+        try expect(!pending.deferUntilNextRequest(), "idle collector rescheduled the sync timer")
+
+        let missing = AppState(isolatedSnapshotOnly: ())
+        try expect(missing.isLoadingSnapshot && !missing.hasUsageSnapshot, "startup exposed zero counters")
+        await missing.waitForInitialSnapshot()
+        try expect(!missing.isLoadingSnapshot && missing.usageStatusText == L("暂无用量数据"), "missing cache shown as synced")
+        try expect(missing.snapshotForSync == nil, "missing cache became a zero upload")
+        try FileManager.default.createDirectory(at: AppPaths.usageJSON.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try JSONEncoder().encode(exactSnapshot()).write(to: AppPaths.usageJSON)
+        let state = AppState(isolatedSnapshotOnly: ())
+        try expect(state.snapshotForSync == nil, "temporary startup value exposed for sync")
+        await state.waitForInitialSnapshot()
+        try expect(state.snapshotForSync?.totals.tokens == 10, "loaded cache did not become available for sync")
+        try expect(state.usageStatusText == L("本机用量"), "local data was presented as an acknowledged upload")
+        let generated = Date(timeIntervalSince1970: 1_700_000_000) // Before the fixture; no collection.
+        var changes = 0
+        let observed = state.objectWillChange.sink { changes += 1 }
+        defer { observed.cancel() }
+        for _ in 0..<10 { state.refreshForForeground(now: generated) }
+        try expect(!state.isRefreshing && changes == 0, "unchanged foreground refresh invalidated the window")
+
+        let quota = CodexQuotaSnapshot(
+            fetchedAt: generated,
+            fiveHour: CodexQuotaWindow(kind: .fiveHour, usedPercent: 10, resetsAt: nil),
+            sevenDay: nil
+        )
+        state.applyQuotaRenderFixture(codex: quota, claude: quota)
+        state.refreshForForeground(now: generated)
+        try expect(!state.hasAnyQuota, "disabled quota retained stale readings")
+        let resetChanges = changes
+        state.refreshForForeground(now: generated)
+        try expect(changes == resetChanges, "cleared quota kept publishing changes")
+
+        // The same formatter must work across a daylight-saving boundary and
+        // it must not carry a previous calculation's time zone into a new one.
+        let rows = ["2026-03-07", "2026-03-08", "2026-03-09"].map {
+            DailyUsage(date: $0, tools: ["Codex": 1], totalTokens: 1, cost: 0)
+        }
+        let now = ISO8601DateFormatter().date(from: "2026-03-09T01:00:00Z")!
+        let west = TimeZone(identifier: "America/Los_Angeles")!
+        let east = TimeZone(identifier: "Asia/Shanghai")!
+        let local = UsageStreakCalculator.current(rows: rows, historyDays: 3, now: now, timeZone: east)
+        let prior = UsageStreakCalculator.current(rows: rows, historyDays: 3, now: now, timeZone: west)
+        let historical = UsageStreakCalculator.measurement(endingOn: "2026-03-09", rows: rows, timeZone: west)
+        try expect(local.days == 3 && local.isLowerBound && local.endingDate == "2026-03-09",
+                   "wrong day or truncation at the window boundary")
+        try expect(prior.days == 2 && !prior.isLowerBound && prior.endingDate == "2026-03-08",
+                   "time zone leaked into the current streak")
+        try expect(historical.days == 3, "spring daylight saving time lost an active day")
+    }
+    #endif
+
+    private static func checkModelPrivacy() throws {
+        let paths = ["/Users/example/private/a", "~/private/b", #"C:\private\c"#,
+                     "d:/private/d", #"\\private\share\e"#, "FiLe:///private/f"]
+        let root = AppPaths.appSupportRoot.appendingPathComponent("model-fixture")
+        let task = root.appendingPathComponent("Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/one")
+        try FileManager.default.createDirectory(at: task, withIntermediateDirectories: true)
+        let messages = try (paths + ["vendor/model"]).enumerated().map { offset, model -> [String: Any] in
+            let payload = try JSONSerialization.data(withJSONObject: ["tokensIn": 12, "tokensOut": 3, "modelId": model])
+            return ["type": "say", "say": "api_req_started", "ts": 1797076800000 + offset,
+                    "text": String(decoding: payload, as: UTF8.self)]
+        }
+        try JSONSerialization.data(withJSONObject: messages).write(to: task.appendingPathComponent("ui_messages.json"))
+        let fresh = UsageCollector.collectUsageSnapshotForTests(additionalHomeURL: root, includeExperimentalAgentSources: true)
+        let buckets = try TeamSyncProtocol.dailyBuckets(snapshot: fresh)
+        try expect(buckets.count == 2 && buckets.first(where: { $0.model == "vendor/model" })?.inputTokens == 12
+            && buckets.first(where: { $0.model == "local-path-model" })?.inputTokens == 12 * paths.count,
+            "Path redaction lost usage or rewrote a provider-qualified ID")
+        var cached = exactSnapshot()
+        for path in paths {
+            cached.daily[0].atomicUsage?[0].model = path
+            let build = try TeamSyncProtocol.dailyBucketBuild(snapshot: cached)
+            try expect(build.buckets.isEmpty && build.omittedIncompleteBucketCount == 1, "Cached path escaped")
+        }
+        cached.daily[0].totalTokens = 0
+        cached.daily[0].atomicUsage = [DailyAtomicUsage(tool: "Codex", model: paths[0], inputTokens: 0,
+            outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0)]
+        let corrections = try TeamSyncProtocol.dailyBuckets(snapshot: cached)
+        try expect(corrections.isEmpty, "A zero correction exported the original path")
     }
 
     private static func exactSnapshot() -> UsageSnapshot {

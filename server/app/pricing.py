@@ -34,7 +34,8 @@ def normalize_model(value: str) -> str:
                 name = candidate
                 break
     snapshot = re.search(r'-(20\d{2}-\d{2}-\d{2}|20\d{6})$', name)
-    if snapshot:
+    # Gemini pricing is verified only for the named model or tool selector.
+    if snapshot and not name.startswith('gemini-'):
         stamp = snapshot.group(1)
         try:
             date.fromisoformat(stamp)

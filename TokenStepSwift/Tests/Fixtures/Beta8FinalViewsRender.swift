@@ -22,7 +22,7 @@ struct Beta8FinalViewsRender {
     private static let serverOrigin = Beta8CommunityRenderFixture.serverOrigin
 
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         _ = NSApplication.shared
         try validateIsolation()
         try validateSparseCalendarWindow()
@@ -59,7 +59,10 @@ struct Beta8FinalViewsRender {
             "fixture owner must retain its signed public summary beyond Top 10"
         )
 
-        let appState = AppState(testingCommunityServerOrigin: serverOrigin)
+        let appState = AppState(renderFixtureOrigin: serverOrigin)
+        await appState.waitForInitialSnapshot()
+        try require(!appState.isRefreshingCodexQuota && !appState.isRefreshing && !appState.isTeamSyncing,
+                    "render fixture must not start live services")
         appState.applyCommunityRenderFixture(rank: rank, leaderboard: leaderboard)
         appState.applyQuotaRenderFixture(
             codex: fixtureQuota(fiveHourUsed: 23, sevenDayUsed: 41),

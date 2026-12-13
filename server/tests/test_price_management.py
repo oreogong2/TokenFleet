@@ -550,6 +550,11 @@ def test_new_sources_do_not_break_beta15_catalog_hash_etag_or_other_price_update
     public = harness.client.get('/api/v1/public/price-catalog')
     body = public.json()
     assert len(full['prices']) == 2 and len(body['prices']) == 1
+    web_catalog = harness.client.get('/api/v1/public/price-catalog?include_gemini=1&include_cursor=1',
+                                     headers={'If-None-Match': public.headers['etag']})
+    assert web_catalog.status_code == 200
+    assert web_catalog.json() == full
+    assert harness.client.get('/api/v1/public/price-catalog?include_gemini=1').json() == body
     assert body['prices'] == initial.json()['prices']
     assert body['revision'] == full['revision'] > initial.json()['revision']
     assert body['version'] != full['version']
@@ -565,6 +570,7 @@ def test_new_sources_do_not_break_beta15_catalog_hash_etag_or_other_price_update
     a = harness.enroll(admin_name='a_admin', user_name='a_member')
     b = harness.enroll(admin_name='b_admin', user_name='b_member')
     assert harness.signed_get(a, '/api/v1/device/price-catalog').json() == body
+    assert harness.signed_get(a, '/api/v1/device/price-catalog/extended').json() == body
     assert harness.signed_get(b, '/api/v1/device/price-catalog').json()['prices'] == []
     assert harness.client.get('/api/v1/price-management/catalog',
         headers=harness.auth('b_admin')).json()['prices'] == []
@@ -578,3 +584,91 @@ def test_new_sources_do_not_break_beta15_catalog_hash_etag_or_other_price_update
     assert len(after['prices']) == 2 and after['revision'] > body['revision']
     assert after['version'] != body['version']
     assert all(p['model'] == 'gpt-6-astra' for p in after['prices'])
+
+
+@pytest.mark.parametrize('model,tool', [
+    ('gemini-4-carbon', '*'), ('gemini-4-neon', '*'), ('gemini-4-hydrogen', '*'),
+    ('gemini-4-neon-xhigh', 'Antigravity'), ('gemini-4-carbon-high', 'Antigravity'),
+    ('gemini-4-hydrogen-xhigh', 'Antigravity'),
+])
+def test_gemini_verified_scopes(model, tool):
+    from app.price_management import OfficialPriceImport
+    data = payload(tool=tool, model=model, cache_write_per_million=None,
+                   source_url='https://aistudio.google.com/docs/pricing')
+    assert OfficialPriceImport(**data).model == model
+
+
+@pytest.mark.parametrize('override', [
+    {'model': 'gemini-4-hydrogen-tiered-high'}, {'model': 'gemini-4-carbon-xhigh'},
+    {'model': 'gemini-4-neon-high-20261212'}, {'model': 'gemini-2.5-flash'},
+    {'model': 'google/gemini-4-neon'}, {'model': 'gemini-4-neon'},
+    {'tool': '*'}, {'tool': 'Cursor'}, {'cache_write_per_million': '0'},
+    {'source_url': 'https://aistudio.google.com/docs/pricing//'},
+    {'source_url': 'https://aistudio.google.com:0/docs/pricing'},
+    {'source_url': 'https://AISTUDIO.google.com/docs/pricing'},
+    {'source_url': 'https://aistudio.google.com/docs/models'},
+    {'source_url': 'https://aistudio.google.com.example.org/docs/pricing'},
+    {'source_url': 'https://developers.openai.com/api/docs/pricing'},
+])
+def test_gemini_unknown_tier_and_tool_rejected(override):
+    from app.price_management import OfficialPriceImport
+    from pydantic import ValidationError
+    data = payload(tool='Antigravity', model='gemini-4-neon-high', cache_write_per_million=None,
+                   source_url='https://aistudio.google.com/docs/pricing')
+    with pytest.raises(ValidationError):
+        OfficialPriceImport(**(data | override))
+
+
+def test_gemini_opt_in_catalog_and_astra_price_backfill(harness):
+    harness.app.state.settings = replace(harness.app.state.settings, public_org_slug='alpha')
+    _, headers, _ = issue(harness)
+    device = harness.enroll(admin_name='a_admin', user_name='a_member')
+    report = harness.usage_payload()
+    buckets = [('Antigravity', 'gemini-4-neon-high'), ('Other', 'gemini-4-neon-high'),
+               ('Antigravity', 'gemini-4-hydrogen-tiered-high'), ('Codex', 'gpt-6.3-astra'),
+               ('Codex', 'chatgpt/gpt-6.3-astra'),
+               ('Antigravity', 'gemini-4-neon-high-20261212'),
+               ('Antigravity', 'gemini-4-neon-high-2026-12-12'),
+               ('Other', 'gemini-4-neon-low')]
+    report['buckets'] = [dict(report['buckets'][0], tool=tool, model=model, input_tokens=1000000,
+                              output_tokens=1000000, cache_read_tokens=1000000, cache_write_tokens=0)
+                         for tool, model in buckets]
+    assert harness.signed_post(device, report).status_code == 200
+    for data in [
+        payload(model='gpt-6.3-astra', input_per_million='8', output_per_million='40',
+                cache_read_per_million='0.40', cache_write_per_million=None),
+        payload(tool='Antigravity', model='gemini-4-neon-high', input_per_million='3', output_per_million='15',
+                cache_read_per_million='0.15', cache_write_per_million=None,
+                source_url='https://aistudio.google.com/docs/pricing')
+    ]:
+        for expected in (1, 0):
+            r = harness.client.post('/api/v1/price-management/versions', headers=headers, json=data)
+            assert r.status_code == 200, r.text
+            assert r.json()['backfill']['changed_rows'] == expected
+            catalog = harness.client.get('/api/v1/public/price-catalog?include_gemini=1')
+            assert r.json()['catalog_version'] == catalog.json()['version']
+    with harness.session_factory() as session:
+        rows = session.scalars(select(DailyUsage).where(DailyUsage.device_id == device.id)).all()
+        assert {(r.tool, r.model): r.cost_microunits for r in rows} == dict(
+            zip(buckets, (18150000, None, None, 48400000, None, None, None, None)))
+    # A different tool cannot establish the start date of an Antigravity price.
+    absent = payload(tool='Antigravity', model='gemini-4-neon-low', cache_write_per_million=None,
+                     source_url='https://aistudio.google.com/docs/pricing/')
+    rejected = harness.client.post('/api/v1/price-management/versions', headers=headers, json=absent)
+    assert rejected.status_code == 422 and 'first appearance' in rejected.text
+    path = '/api/v1/public/price-catalog'
+    legacy = harness.client.get(path)
+    rich = harness.client.get(path + '?include_gemini=1', headers={'If-None-Match': legacy.headers['etag']})
+    assert rich.status_code == 200 and rich.headers['etag'] != legacy.headers['etag']
+    assert [p['model'] for p in legacy.json()['prices']] == ['gpt-6.3-astra']
+    assert len(rich.json()['prices']) == 2
+    assert rich.json()['revision'] == legacy.json()['revision']
+    signed_path = '/api/v1/device/price-catalog'
+    assert harness.signed_get(device, signed_path).json() == legacy.json()
+    extended = signed_path + '/extended'
+    assert harness.client.get(extended).status_code == 401
+    assert harness.signed_get(device, extended).json() == rich.json()
+    other = harness.enroll(admin_name='b_admin', user_name='b_member')
+    assert harness.signed_get(other, extended).json()['prices'] == []
+    assert harness.client.get(path + '?include_gemini=1',
+                              headers={'If-None-Match': rich.headers['etag']}).status_code == 304

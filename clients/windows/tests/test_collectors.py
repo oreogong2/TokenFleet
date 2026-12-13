@@ -150,6 +150,13 @@ def _pi_message(entry_id: str, _session_id: str, model: str) -> dict:
     }
 
 
+class _LedgerClock(datetime):
+    # Keep fixed SQLite and binary generation timestamps inside the default history window.
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 13, 0, 0, tzinfo=timezone.utc).astimezone(tz)
+
+
 class CollectorTests(unittest.TestCase):
     def test_cursor_csv_import_is_bom_safe_idempotent_and_deletable(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -255,11 +262,12 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(result.diagnostics.source_status["ZCode"], "ok")
             self.assertEqual(result.diagnostics.source_status["Cursor"], "ok")
 
-    def test_experimental_sources_are_capped_at_180_days_and_paths_are_disclosed(self) -> None:
+    def test_365_day_default_and_experimental_cap_and_disclosed_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
-            recent = datetime.now(timezone.utc) - timedelta(days=30)
-            old = datetime.now(timezone.utc) - timedelta(days=181)
+            today = datetime.now(collectors_module.SHANGHAI)
+            recent = today - timedelta(days=364)
+            old = today - timedelta(days=365)
             cursor_archive = home / "cursor-usage.json"
             cursor_archive.write_text(
                 json.dumps(
@@ -307,6 +315,9 @@ class CollectorTests(unittest.TestCase):
                 ],
             )
 
+            default = collect_usage(home, include_experimental=True, cursor_archive=cursor_archive)
+            self.assertEqual({b["tool"]: _bucket_total(b) for b in default.buckets}, {"Qwen Code": 15})
+            self.assertEqual(collect_usage(home, history_days=180, include_experimental=True).total_tokens, 0)
             result = collect_usage(
                 home,
                 history_days=366,
@@ -1310,6 +1321,328 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(_bucket_total(by_tool["Cline"]), 120)
             for source in ("OpenCode", "Grok", "Qwen Code", "Cursor", "Cline"):
                 self.assertEqual(result.diagnostics.source_status[source], "ok")
+
+    def test_gemini_cli_counts_final_messages_once_across_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            root = home / ".gemini/tmp/project/chats"
+            stamp = datetime.now(timezone.utc).isoformat()
+            head = {"sessionId": "s1"}
+            msg = {"id": "a", "type": "gemini", "model": "gemini-test", "timestamp": stamp, "content": "PRIVATE"}
+            tokens = {"input": 100, "output": 10, "thoughts": 2, "cached": 40, "tool": 3, "total": 115}
+            write_jsonl(root / "session-old.json", [dict(head, messages=[dict(msg, tokens=tokens)])])
+            write_jsonl(root / "session-new.jsonl", [head, msg, {"id": "a", "tokens": tokens},
+                        dict(msg, id="b", tokens=tokens), dict(msg, id="b", tokens=tokens),
+                        dict(msg, id="c", type="user", tokens=tokens),
+                        dict(msg, id="d", tokens=dict(tokens, cached=101)),
+                        dict(msg, id="e", tokens=dict(tokens, total=155)),
+                        dict(msg, id="f", tokens=dict(tokens, input=True))])
+            write_jsonl(root / "other.jsonl", [head, dict(msg, id="ignore", tokens=tokens)])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 230)
+            self.assertEqual(result.buckets[0]["tool"], "Gemini CLI")
+            self.assertNotIn("PRIVATE", json.dumps(result.buckets))
+            self.assertEqual(result.diagnostics.source_files["Gemini CLI"], 2)
+
+    @mock.patch.object(collectors_module, "datetime", _LedgerClock)
+    def test_mimo_minimax_read_only_ledger_and_extension_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            paths = experimental_scan_paths(home)
+            originals = {}
+            for tool, sql in (("MiMo Code", """
+CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
+INSERT INTO message VALUES ('m1','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":15,"write":1}}}');
+INSERT INTO message VALUES ('zero','one','{"role":"assistant","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":0,"output":0}}');
+INSERT INTO message VALUES ('bad','two','{"role":"user","modelID":"mimo-test","time":{"created":1797076800000},"tokens":{"input":100,"output":3}}');
+"""), ("MiniMax Code", """
+CREATE TABLE local_runtime_token_usage(id INTEGER PRIMARY KEY,msg_id TEXT,session_id TEXT,ts INTEGER,model TEXT,input_tokens INTEGER,output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,cache_write_tokens INTEGER,raw TEXT);
+INSERT INTO local_runtime_token_usage VALUES
+(1,'3','s1',1797076800000,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+(2,'3','s2',1797076800050,'mm-test',100,10,5,8,2,'{"totalTokens":120}'),
+(3,NULL,'s2',1797076800060,'mm-test',100,10,5,8,2,'{"totalTokens":125}'),
+(4,'bad','s2',1797076800070,'mm-test',100,10,5,8,2,'{"totalTokens":1000}');
+""")):
+                for filename in paths[tool]:
+                    db = Path(filename)
+                    db.parent.mkdir(parents=True, exist_ok=True)
+                    with closing(sqlite3.connect(db)) as connection:
+                        connection.executescript(sql)
+                    originals[db] = db.read_bytes()
+            for tool in ("Roo Code", "Kilo Code"):
+                message = {"type": "say", "ts": 1797076800000, "say": "api_req_started",
+                           "text": json.dumps({"tokensIn": 20, "tokensOut": 2, "cacheReads": 3, "modelId": "m"})}
+                bad = dict(message, ts=1797076800100, text=json.dumps({"tokensIn": 55, "tokensOut": -1}))
+                for root in paths[tool][:2]:
+                    write_jsonl(Path(root) / "task/ui_messages.json", [[message, bad]])
+                    write_jsonl(Path(root) / "task/reports/decoy/ui_messages.json", [[message]])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual({b["tool"]: _bucket_total(b) for b in result.buckets},
+                             {"MiMo Code": 31, "MiniMax Code": 245, "Roo Code": 25, "Kilo Code": 25})
+            for path, contents in originals.items():
+                self.assertEqual(path.read_bytes(), contents)
+
+    def test_task_model_paths_are_merged_before_sync_without_losing_usage(self) -> None:
+        from tokenfleet.protocol import ProtocolError, daily_payload
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            paths = experimental_scan_paths(home)
+            local = ["/Users/example/private/a", "~/private/b", r"C:\private\c",
+                     "d:/private/d", r"\\private\share\e", "FiLe:///private/f"]
+            at = int(datetime.now(timezone.utc).timestamp()) * 1000
+            messages = [
+                {"type": "say", "say": "api_req_started", "ts": at + i,
+                 "text": json.dumps({"tokensIn": 12, "tokensOut": 3, "modelId": model})}
+                for i, model in enumerate(local + ["vendor/model"])
+            ]
+            for tool in ("Roo Code", "Kilo Code"):
+                write_jsonl(Path(paths[tool][0]) / "task/ui_messages.json", [messages])
+            result = collect_usage(home, include_experimental=True)
+            buckets = daily_payload(result.buckets, collector_version="test")["buckets"]
+            self.assertEqual(len(buckets), 4)
+            for tool in ("Roo Code", "Kilo Code"):
+                self.assertEqual({b["model"]: _bucket_total(b) for b in buckets if b["tool"] == tool},
+                                 {"vendor/model": 15, "local-path-model": 15 * len(local)})
+            for path in local:
+                with self.assertRaises(ProtocolError):
+                    daily_payload([dict(buckets[0], model=path, input_tokens=0, output_tokens=0)],
+                                  collector_version="test")
+
+    def test_missing_ledger_schema_or_malformed_session_does_not_block_other_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            paths = experimental_scan_paths(home)
+            self.assertEqual(set(paths), set(collectors_module.SWITCHED_EXPERIMENTAL_SOURCE_NAMES))
+            for tool in ("MiMo Code", "MiniMax Code"):
+                db = Path(paths[tool][0])
+                db.parent.mkdir(parents=True, exist_ok=True)
+                db.write_bytes(b"unreadable")
+            write_jsonl(home / ".gemini/tmp/project/chats/session-incomplete.jsonl",
+                        [{"sessionId": "x"}, {"type": "gemini", "id": "missing-time", "tokens": {}}])
+            write_jsonl(home / ".kimi/sessions/p/s/wire.jsonl", [{
+                "type": "step.end", "uuid": "ok", "time": datetime.now(timezone.utc).isoformat(),
+                "usage": {"inputOther": 10, "output": 2}}])
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 12)
+            self.assertEqual(result.diagnostics.source_status["MiniMax Code"], "query_failed")
+            self.assertEqual(result.diagnostics.source_status["MiMo Code"], "query_failed")
+            self.assertEqual(result.diagnostics.source_status["Gemini CLI"], "missing_valid_rows")
+
+    def test_alternate_agent_roots_do_not_recount_mirrors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            now = datetime.now(timezone.utc)
+            stamp = now.isoformat()
+            qoder = {"type": "assistant", "timestamp": stamp, "session_id": "q",
+                     "message": {"role": "assistant", "model": "q-test", "id": "q1",
+                                 "usage": {"input_tokens": 10, "output_tokens": 1}}}
+            write_jsonl(home / ".qoder/projects/p/a.jsonl", [qoder])
+            write_jsonl(home / ".qoder-cn/projects/p/a.jsonl", [qoder, dict(qoder, message=dict(qoder["message"], id="q2"))])
+            kimi = {"type": "step.end", "uuid": "e1", "time": int(now.timestamp() * 1000),
+                    "usage": {"inputOther": 20, "output": 2}}
+            write_jsonl(home / ".kimi/sessions/p/s/wire.jsonl", [kimi])
+            work = home / "AppData/Roaming/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home"
+            write_jsonl(work / "sessions/p/s/agents/one/wire.jsonl", [kimi, dict(kimi, uuid="e2")])
+            desktop = home / "AppData/Roaming/Claude-3p/claude-code-sessions/u/o/local_123"
+            write_jsonl(desktop / ".claude/projects/p/chat.jsonl", [qoder])
+            write_jsonl(desktop / "audit.jsonl", [dict(qoder, message=dict(qoder["message"], id="q3"))])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual({b["tool"]: _bucket_total(b) for b in result.buckets},
+                             {"Kimi": 44, "Qoder": 22, "Claude Code": 11})
+
+    def test_old_files_do_not_crowd_out_recent_sessions_or_desktop_directories(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            now = datetime.now(timezone.utc).isoformat()
+            root = home / ".codex/sessions"
+            for i in range(4):
+                write_jsonl(root / f"{i}.jsonl", [])
+            paths = list(root.rglob("*.jsonl"))
+            for path in paths[:-1]:
+                os.utime(path, (1, 1))
+            write_jsonl(paths[-1], [
+                {"type": "session_meta", "timestamp": now, "payload": {"id": "active"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {"type": "event_msg", "timestamp": now, "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}}}}])
+            desktop = home / "AppData/Roaming/Claude/local-agent-mode-sessions/a/b"
+            desktop.mkdir(parents=True)
+            for n in range(512):
+                (desktop / f"local_{n}.json").touch()
+            write_jsonl(desktop / "local_z/.claude/projects/x/log.jsonl", [
+                {"type": "assistant", "uuid": "u", "timestamp": now,
+                 "message": {"model": "claude-test", "usage": {"input_tokens": 12}}}])
+            with mock.patch.object(collectors_module, "MAX_SOURCE_FILES", 2):
+                self.assertEqual(collect_usage(home).total_tokens, 10)
+                self.assertEqual(collect_usage(home, include_experimental=True).total_tokens, 22)
+
+    def test_native_provider_homes_are_opt_in_and_deduplicated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            now = datetime.now(timezone.utc).isoformat()
+            orca = home / "AppData/Roaming/orca"
+            write_jsonl(home / ".t3/userdata/settings.json", [{"providerInstances": {
+                "work": {"driver": "codex", "config": {"homePath": "~/work"}},
+                "disabled": {"driver": "codex", "enabled": False, "config": {"homePath": "~/other"}},
+                "escape": {"driver": "codex", "config": {"homePath": "~/work/../other"}},
+                "shadow": {"driver": "codex", "config": {"shadowHomePath": "~/other"}},
+                "local": {"driver": "claudeAgent",
+                          "environment": [{"name": "CLAUDE_CONFIG_DIR", "value": "~/chat"}]},
+            }}])
+            write_jsonl(home / ".paseo/config.json", [{"agents": {"providers": {
+                "personal": {"extends": "codex", "env": {"CODEX_HOME": "~/paseo"}},
+                "claude": {"env": {"CLAUDE_CONFIG_DIR": "~/chat"}},
+            }}}])
+
+            def session(index: int) -> list[dict]:
+                return [
+                    {"type": "session_meta", "timestamp": now, "payload": {"id": f"session-{index}"}},
+                    {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    {"type": "event_msg", "timestamp": now, "payload": {"type": "token_count",
+                        "info": {"total_token_usage": codex_usage(80, 20, 40)}}},
+                ]
+
+            write_jsonl(home / ".codex/sessions/one.jsonl", session(1))
+            write_jsonl(home / "work/sessions/mirror.jsonl", session(1))
+            write_jsonl(home / "work/sessions/two.jsonl", session(2))
+            write_jsonl(home / "paseo/sessions/three.jsonl", session(3))
+            write_jsonl(orca / "codex-accounts/a/home" / "sessions/four.jsonl", session(4))
+            write_jsonl(orca / "codex-runtime-home/home" / "sessions/mirror.jsonl", session(4))
+            write_jsonl(home / "paseo/archived_sessions/old.jsonl", session(5))
+            write_jsonl(home / "other/sessions/blocked.jsonl", session(6))
+            chat = {"type": "assistant", "timestamp": now, "message": {
+                "id": "msg_shared", "model": "claude-test", "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            }}
+            write_jsonl(home / "chat/projects/one.jsonl", [chat])
+            write_jsonl(orca / "claude-profiles/b/home" / "projects/mirror.jsonl", [chat])
+            desktop = home / "AppData/Local/Packages/Claude_example/LocalCache/Roaming/Claude"
+            nested = desktop / "local-agent-mode-sessions/user/org/local_1"
+            write_jsonl(nested / "audit.jsonl", [dict(chat, message=dict(chat["message"], id="ignore"))])
+            completed = {"type": "assistant", "timestamp": now, "uuid": "stable-entry", "requestId": "req", "message": {
+                "id": "msg_final",
+                "model": "claude-test", "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2},
+            }}
+            partial = dict(completed, message={"model": "claude-test", "usage": {"input_tokens": 1}})
+            write_jsonl(nested / ".claude/projects/a/agent.jsonl", [chat, completed])
+            write_jsonl(home / "chat/projects/partial.jsonl", [partial])
+            self.assertEqual(collect_usage(home).total_tokens, 100)
+            roots = collectors_module._native_roots(home, True)
+            self.assertEqual([len(paths) for paths in roots], [5, 4])
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 419)
+            self.assertEqual({row["tool"] for row in result.buckets}, {"Codex", "Claude Code"})
+
+    def test_claude_request_only_stream_joins_final_response_through_uuid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory)
+            project = home / ".claude/projects/a"
+            start = {"type": "assistant", "timestamp": datetime.now(timezone.utc).isoformat(),
+                     "requestId": "req", "message": {"model": "m", "usage": {"input_tokens": 1}}}
+            bridge = dict(start, uuid="fragment")
+            final = {"type": "assistant", "timestamp": start["timestamp"], "uuid": "fragment",
+                     "message": {"id": "response", "model": "m", "usage": {"input_tokens": 12},
+                                 "stop_reason": "end_turn"}}
+            for rows in ([start, bridge, final], [final, bridge, start], [bridge, final, start]):
+                write_jsonl(project / "a.jsonl", rows[:1])
+                write_jsonl(project / "b.jsonl", rows[1:])
+                self.assertEqual(collect_usage(home).total_tokens, 12)
+
+    def test_claude_enriched_id_uses_unique_uuid_and_preserves_distinct_responses(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory)
+            msg = {"model": "m", "usage": {"input_tokens": 12}, "stop_reason": "end_turn"}
+            row = {"type": "assistant", "timestamp": datetime.now(timezone.utc).isoformat(),
+                   "requestId": "req", "uuid": "one"}
+            partial = dict(row, message={"model": "m", "usage": {"input_tokens": 1}})
+            completed = dict(row, message=dict(msg, id="r1"))
+            other = dict(row, uuid="two", message=dict(msg, id="r2"))
+            for records in ([partial, completed, other], [other, completed, partial]):
+                write_jsonl(home / ".claude/projects/a/single.jsonl", records)
+                self.assertEqual(collect_usage(home).total_tokens, 24)
+
+            partial.pop("requestId")
+            bridge = dict(partial, message=dict(partial["message"], id="r1"))
+            final = dict(partial, uuid="final", message=dict(msg, id="r1"))
+            write_jsonl(home / ".claude/projects/a/single.jsonl", [partial, bridge, final])
+            self.assertEqual(collect_usage(home).total_tokens, 12)
+
+    @mock.patch.object(collectors_module, "datetime", _LedgerClock)
+    def test_antigravity_database_only_session_and_transcript_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            sql = """
+CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+INSERT INTO gen_metadata VALUES
+(1,X'0a3a22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+(2,X'0a3a22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+(3,X'0a3c22181007180320022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a01154d4f44454c5f504c414345484f4c4445525f4d3136'),
+(4,X'0a3a22181007180520022832480250015a0a726573706f6e73652d314a08220608c0eef4d8069a011367656d696e692d342d6e656f6e2d7868696768'),
+(5,X'0AFFFF'),
+(6,X'FFFFFFFFFFFFFFFFFFFFFFFF01');
+CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);
+INSERT INTO steps VALUES (144,X'0a0608c0eef4d806');
+INSERT INTO gen_metadata VALUES
+(7,CAST(X'0a222208101418035a0272324a009a011367656d696e692d342d6e656f6e2d7868696768120390011442e0fa20' || zeroblob(540000) AS BLOB)),
+(8,X'0a222208101418035a0272334a009a011367656d696e692d342d6e656f6e2d78686967681203029001'),
+(9,X'0a222208101418035a0272344a009a011367656d696e692d342d6e656f6e2d7868696768120180');
+"""
+            for name in ("antigravity-cli/conversations/first.db", "antigravity-ide/conversations/second.db",
+                         "antigravity-acp/conversations/second.db"):
+                db = home / ".gemini" / name
+                db.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(db)) as connection:
+                    connection.executescript(sql)
+            step = {"type": "PLANNER_RESPONSE", "status": "DONE", "source": "MODEL", "step_index": 0,
+                    "created_at": "2026-12-12T12:00:00Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50}
+            write_jsonl(home / ".gemini/antigravity/brain/first/.system_generated/logs/transcript.jsonl", [step])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            invalid = {"type": "response", "created_at": step["created_at"], "model": step["model"],
+                       "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 1000}}
+            write_jsonl(home / ".gemini/antigravity/brain/second/.system_generated/logs/transcript.jsonl", [invalid])
+            self.assertEqual(result.total_tokens, 145)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 145)
+            self.assertEqual(result.buckets[0]["tool"], "Antigravity")
+            self.assertEqual(result.diagnostics.source_status["Antigravity"], "ok")
+
+    def test_antigravity_completed_model_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            step = {"type": "PLANNER_RESPONSE", "status": "DONE", "source": "MODEL", "step_index": 0,
+                    "created_at": datetime.now(timezone.utc).isoformat(), "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 50}
+            bad = [{"status": "RUNNING"}, {"source": "SYSTEM"}, {"type": "CHECKPOINT"},
+                   {"total_tokens": 10}, {"cache_read_tokens": -1}, {"input_tokens": True},
+                   {"model": ""}, {"input_tokens": 1.5}, {"created_at": "invalid"}]
+            filename = ".system_generated/logs/transcript.jsonl"
+            root = home / ".gemini"
+            write_jsonl(root / "antigravity-cli/brain/first" / filename,
+                        [step] + [dict(step, step_index=i, **delta) for i, delta in enumerate(bad, 1)])
+            write_jsonl(root / "antigravity/brain/first" / filename, [step])
+            write_jsonl(root / "antigravity/brain/second" / filename, [step])
+            self.assertEqual(collect_usage(home).total_tokens, 0)
+            result = collect_usage(home, include_experimental=True)
+            self.assertEqual(result.total_tokens, 120)
+            self.assertEqual(len(result.buckets), 1)
+            self.assertEqual(result.buckets[0]["model"], "gemini-4-neon-xhigh")
+            self.assertEqual(result.buckets[0]["cache_read_tokens"], 100)
+
+            nested = {k: v for k, v in step.items() if not k.endswith("_tokens")}
+            nested.update(step_index=25, usageMetadata={"promptTokenCount": 10, "candidatesTokenCount": 2,
+                                                         "totalTokenCount": 12})
+            generic = dict(nested, type="response", id="local")
+            for session in ("first", "second"):
+                write_jsonl(root / "antigravity/brain" / session / filename,
+                            [step, nested, generic, dict(nested, step_index=26, status="RUNNING"),
+                             dict(nested, step_index=27, input_tokens=-1)])
+            self.assertEqual(collect_usage(home, include_experimental=True).total_tokens, 168)
 
     def test_copilot_preference_antigravity_and_droid_cumulative_barriers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

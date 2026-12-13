@@ -7,7 +7,7 @@ import {
   resetCommunityCapabilities,
 } from "../community-capabilities.js";
 
-test("supported tool catalog freezes the twenty beta.11 data labels", () => {
+test("supported tool catalog matches distinct collector labels, not wrapper apps", () => {
   assert.deepEqual(
     SUPPORTED_TOOL_CATALOG.map(({ label }) => label),
     [
@@ -31,9 +31,10 @@ test("supported tool catalog freezes the twenty beta.11 data labels", () => {
       "dsh",
       "Pi",
       "OpenClaw",
+      "Gemini CLI", "MiMo Code", "MiniMax Code", "Roo Code", "Kilo Code",
     ],
   );
-  assert.equal(new Set(SUPPORTED_TOOL_CATALOG.map(({ label }) => label)).size, 20);
+  assert.equal(new Set(SUPPORTED_TOOL_CATALOG.map(({ label }) => label)).size, 25);
   assert.equal(
     SUPPORTED_TOOL_CATALOG.find(({ label }) => label === "Kimi").displayName,
     "Kimi Code",

@@ -260,8 +260,8 @@ enum DataService {
     }
 
     static func hasPendingPricingReestimationNotice(for snapshot: UsageSnapshot) -> Bool {
-        snapshot.totals.pricingVersion == TokenPricingCatalog.version
-            && FileManager.default.fileExists(atPath: AppPaths.pricingReestimationNoticeMarker.path)
+        FileManager.default.fileExists(atPath: AppPaths.pricingReestimationNoticeMarker.path)
+            && snapshot.totals.pricingVersion == TokenPricingCatalog.version
     }
 
     private static func loadCollectionCheckpoint() -> CollectionCheckpoint? {
@@ -365,7 +365,7 @@ enum DataService {
     static func collectorHelperQualityOfServiceForTests() -> QualityOfService {
         collectorHelperProcess(
             helperURL: URL(fileURLWithPath: "/usr/bin/true"),
-            historyDays: 180,
+            historyDays: TokenStepSettings.defaults.historyDays,
             force: false
         ).qualityOfService
     }

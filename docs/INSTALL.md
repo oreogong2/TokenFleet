@@ -1,12 +1,14 @@
 # TokenFleet 社群成员安装与多设备登记
 
-状态：当前发布版本为 beta.17（tag `v0.1.0-beta.17`），源码安装固定检出本次 GitHub Release 标注的完整 commit SHA。源码版不会自动更新；服务端与网页独立部署，客户端升级要求以发布说明为准。现阶段不提供 Developer ID、公证 DMG 或 App Store 版本；上游 TokenStep 的安装包不是 TokenFleet。
+状态：当前发布版本为 beta.18（tag `v0.1.0-beta.18`），源码安装固定检出本次 GitHub Release 标注的完整 commit SHA。源码版不会自动更新；服务端与网页独立部署，客户端升级要求以发布说明为准。现阶段不提供 Developer ID、公证 DMG 或 App Store 版本；上游 TokenStep 的安装包不是 TokenFleet。
 
-> **beta.17 升级提醒：** 使用 Codex 的 Mac 和 Windows 用户请原位升级一次。升级后自动重算原统计与上传范围内可核实的历史错账，并通过原连接同步纠正；无需卸载、清数据或重新登记。原始日志缺失时保留待核，不凭汇总猜测修正。完整步骤见 [beta.17 升级说明](UPGRADE-beta.17.md)。换机上传日期限制继续保留，不支持直接降回旧版。
+> **beta.18 升级提醒**　原位升级即可，无需卸载、重新领码或清理日志。补计较早记录、去除重复统计都可能改变排名。Mac 原有天数设置会保留。详见 [beta.18 升级说明](UPGRADE-beta.18.md)。
 
 > **beta.12 macOS 优化：** 已降低采集 helper 与 sqlite3 查询的系统优先级，并把冷启动后的首次自动采集延后约 105 秒；用户手动“立即刷新”仍会立即执行。老用户在原设备原位升级即可，不要卸载、清数据或重新领取设备码。
 
-> **beta.11 升级提醒：** macOS 与 Windows 的实验 Agent 来源将在升级后默认开启（包括老用户），自动只读扫描新增工具的固定目录，默认统计最近 180 天；macOS 沿用用户原有统计窗口。个人总量和排行榜普遍上涨属于正常补计。用户可随时在 macOS“设置 → 统计与采集”或 Windows 本机页／`tokenfleet experimental disable` 关闭，beta.11 及后续版本中的显式关闭会永久尊重。Windows 的 ZCode 继续默认采集且不受开关控制；Cursor 仍需主动导入 Usage CSV，Copilot OTel 仍需自行开启 exporter，结果可能显示为 Copilot CLI 或 Copilot Chat。
+> **当前源码的统计范围**　macOS 新安装及 Windows 默认统计最近 365 天，含当天。macOS 已保存的天数、手动关闭的来源和换机后的上传日期限制均保留。首次刷新可能补计较早的用量，并通过已开启的同步更新排名。
+
+> **beta.11 升级提醒：** macOS 与 Windows 的实验 Agent 来源将在升级后默认开启（包括老用户），自动只读扫描新增工具的固定目录，当前版本默认统计最近 365 天；macOS 沿用用户原有统计窗口。个人总量和排行榜普遍上涨属于正常补计。用户可随时在 macOS“设置 → 统计与采集”或 Windows 本机页／`tokenfleet experimental disable` 关闭，beta.11 及后续版本中的显式关闭会永久尊重。Windows 的 ZCode 继续默认采集且不受开关控制；Cursor 仍需主动导入 Usage CSV，Copilot OTel 仍需自行开启 exporter，结果可能显示为 Copilot CLI 或 Copilot Chat。
 
 ## 1. 三套身份不要混在一起
 

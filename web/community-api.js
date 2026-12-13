@@ -4,9 +4,10 @@ import {
   parseJsonWithLosslessIntegers,
   toQuery,
 } from "./api.js";
-import { sanitizePublicFilters } from "./community-contract.js?v=batch1-sync-cost-1";
+import { sanitizePublicFilters } from "./community-contract.js?v=rank-365-1";
 
 export const PUBLIC_API_PATHS = Object.freeze({
+  prices: "/api/v1/public/price-catalog?include_gemini=1&include_cursor=1",
   capabilities: "/api/v1/public/capabilities",
   leaderboard: "/api/v1/public/priced-leaderboard",
   member: "/api/v1/public/priced-members",
@@ -75,6 +76,9 @@ export function createCommunityApiClient({
   }
 
   return {
+    prices() {
+      return request(PUBLIC_API_PATHS.prices);
+    },
     capabilities() {
       return request(PUBLIC_API_PATHS.capabilities);
     },

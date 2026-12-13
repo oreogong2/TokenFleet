@@ -18,7 +18,7 @@ TokenFleet 包含原生 macOS 菜单栏 App 和轻量 Windows 参赛端，用来
 
 ## 当前发布方式
 
-> **当前发布版本是 beta.17（tag `v0.1.0-beta.17`）。** 修复 Codex 分段续写、回退分支的累计值重复统计与 Windows 续写遗漏。Mac / Windows 用户原位升级后，会在原统计与上传范围内重算可核实的历史并自动同步纠正，包括明确的零用量纠正；不清日志、不换昵称、不重新登记。缺失或不一致的历史引用保持待核，不猜测扣数。仍为源码分发，需升级一次。详见 [beta.17 升级说明](docs/UPGRADE-beta.17.md)。
+> **当前发布版本是 beta.18（tag `v0.1.0-beta.18`）。** Mac 和 Windows 增加第三方工具用量识别，改进 Gemini 统计与历史补计。Mac 加快历史页计算，Windows 本机用量可先于社群名次显示。请在原电脑上原位升级，保留连接和数据。新版网页榜单需要管理员另行部署。详见 [beta.18 升级说明](docs/UPGRADE-beta.18.md)。
 > 新成员加入方式请联系社群管理员获取安装指南。
 > 安装时，客户端固定检出本次 GitHub Release 标注的完整 commit SHA。Windows 检测到 ZCode 用量库后会自动采集且不受实验开关控制；实验来源可在 macOS 设置或 Windows 本机页／CLI 随时关闭。Cursor 仍需主动导入 CSV，Copilot OTel 仍需自行开启 exporter。
 > 服务端与网页会独立部署经复核的更新；客户端始终固定到 GitHub Release 的完整提交。是否需要成员升级，以该版本的升级说明为准。
@@ -79,12 +79,14 @@ TokenFleet 把分散在不同 AI 工具里的用量汇成一份本地日志，�
 
 - Codex：读取本地 JSONL 用量元数据并维护逐会话增量缓存；缓存异常时自动重建，必要时回退 Codex 本地 SQLite 汇总。
 - Claude Code：读取 `~/.claude/projects/**/*.jsonl` 里的 usage 元数据。
+- 开启实验来源后，T3 Code、Paseo、Orca 和部分 Claude 桌面会话的本地用量按实际使用的 Codex 或 Claude Code 计入。支持的目录和去重规则见 [Agent 支持说明](docs/AGENT_SUPPORT.md)。
 - ZCode：只读 `~/.zcode/cli/db/db.sqlite` 的独立 `model_usage` 用量表，不读取会话 transcript，也不读取 ZCode Coding Plan 剩余额度；macOS 随默认开启的实验总开关采集，Windows 在数据库存在时默认采集且不受该开关控制。
 - CC Switch（macOS）：实验支持，读取本机 `proxy_request_logs` 中成功且 token 数大于 0 的请求行。
-- 主流 Agent 实验来源（macOS 与 Windows）：Hermes Agent、WorkBuddy、CodeBuddy、Qoder、Kimi Code、OpenCode、Grok Build、Qwen Code、Cline、GitHub Copilot CLI／Chat、Antigravity、Droid、dsh、Pi 与 OpenClaw；总开关默认开启且可随时关闭，只抽取本地精确 usage 元数据。Copilot OTel 仍需用户自行开启 exporter。
-- Cursor（macOS 与 Windows）：个人账号从 Cursor Dashboard 主动导入 Usage CSV；TokenFleet 不读取 Cursor 登录态，也不自动扫描下载目录。手动导入记录使用客户端正常历史窗口，不受自动实验来源的 180 天上限影响。
+- 主流 Agent 实验来源（macOS 与 Windows）：Hermes Agent、WorkBuddy、CodeBuddy、Qoder（含国内版）、Kimi Code / Work、OpenCode、Grok Build、Qwen Code、Gemini CLI、MiMo Code、MiniMax Code、Roo Code、旧版 Kilo Code 扩展、Cline、GitHub Copilot CLI／Chat、Antigravity、Droid、dsh、Pi 与 OpenClaw；总开关默认开启且可随时关闭，只抽取本地精确 usage 元数据。Copilot OTel 仍需用户自行开启 exporter。
+- macOS 新安装和 Windows 默认统计最近 365 天（含今天）。已有的 macOS 统计天数设置会保留。补计范围以本机可读取的历史记录为准，开启同步后个人总量和排名可能变化。
+- Cursor（macOS 与 Windows）：个人账号从 Cursor Dashboard 主动导入 Usage CSV；TokenFleet 不读取 Cursor 登录态，也不自动扫描下载目录。手动导入记录使用客户端正常历史窗口，不受自动实验来源的 365 天上限影响。
 - 额度显示：Codex 读取本机 Codex 账户限额；Claude Code 会在本机读取 Claude Code 钥匙串凭证，并请求 Anthropic usage 接口获取 5 小时 / 7 天剩余额度。
-- Windows 10/11 参赛端：读取 Codex、Claude Code 本地 JSONL、默认采集的 ZCode 独立用量 SQLite，以及默认开启的 16 个自动实验来源；用当前用户 DPAPI 保护设备 secret，通过计划任务自动同步，并提供本机统计页、预览、状态、手动同步和打开公榜命令。
+- Windows 10/11 参赛端：读取 Codex、Claude Code 本地 JSONL、默认采集的 ZCode 独立用量 SQLite，以及默认开启的 21 个自动实验来源；用当前用户 DPAPI 保护设备 secret，通过计划任务自动同步，并提供本机统计页、预览、状态、手动同步和打开公榜命令。
 
 Windows 仍不采集 CC Switch，也不提供与 macOS 原生 App 完全相同的桌面界面。
 
@@ -196,7 +198,7 @@ TokenStepSwift/dist/TokenFleet.app
 Developer ID 签名 + Apple 公证：
 
 ```bash
-TOKENFLEET_VERSION=0.1.0-beta.17 \
+TOKENFLEET_VERSION=0.1.0-beta.18 \
 TOKENFLEET_BUNDLE_ID="com.yourcompany.TokenFleet" \
 TOKENFLEET_TEAM_ID="ABCDE12345" \
 TOKENFLEET_UPDATE_API_URL="https://updates.example.com/tokenfleet/latest" \

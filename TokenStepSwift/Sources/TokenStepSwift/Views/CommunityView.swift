@@ -49,9 +49,13 @@ struct CommunityView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(leaderboardStatus)
-                        .font(.system(size: 8, weight: .heavy))
-                        .foregroundStyle(Color.tokenGreenDark)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(leaderboardStatus).foregroundStyle(Color.tokenGreenDark)
+                        if appState.settings.teamSyncEnabled && appState.teamSyncState?.automaticRetryStopped == true {
+                            Text(L("本机上传已暂停，请检查社群同步设置")).foregroundStyle(.orange)
+                        }
+                    }
+                    .font(.system(size: 8, weight: .heavy))
                 }
 
                 CommunityLeaderboardHeader()
@@ -196,9 +200,10 @@ struct CommunityView: View {
         let exceeded = appState.communityRank?.exceededPercentage.map { LFormat("超过 %d%% 参榜用户", $0) }
         let tool = currentUserEntry?.primaryTool ?? appState.communityRank?.primaryTool
         var parts = [String]()
+        let streak = appState.activeStreak
         if let exceeded { parts.append(exceeded) }
         if let tool { parts.append(LFormat("主力工具 %@", tool)) }
-        parts.append(localizedStreakDescription(days: appState.activeStreak.days, isLowerBound: appState.activeStreak.isLowerBound))
+        parts.append(localizedStreakDescription(days: streak.days, isLowerBound: streak.isLowerBound))
         return parts.joined(separator: " · ")
     }
 
@@ -323,7 +328,8 @@ private struct CommunityLeaderboardRow: View {
                 .frame(width: 104, alignment: .trailing)
             Text(costText)
                 .lineLimit(2)
-                .help(entry.totals.pricingCoverage.map { LFormat("价格覆盖率 %.1f%%", $0 * 100) } ?? costText)
+                .help(costText)
+                .multilineTextAlignment(.trailing)
                 .font(.system(size: 8, weight: .bold))
                 .foregroundStyle(.secondary)
                 .frame(width: 104, alignment: .trailing)
@@ -341,9 +347,14 @@ private struct CommunityLeaderboardRow: View {
     }
 
     private var costText: String {
-        guard let cost = entry.totals.publiclyPricedCost else { return L("部分模型无公开价") }
+        if entry.totals.mixedCurrency { return L("多币种，未合计") }
+        guard let cost = entry.totals.publiclyPricedCost else { return L("未计价") }
         let amount = TokenStepFormat.money(cost)
-        return entry.totals.unpriced ? L("已计价部分") + " " + amount + "\n" + L("部分模型无公开价") : amount
+        let label = entry.totals.unpriced ? L("已计价部分") + " " + amount : amount
+        guard let coverage = entry.totals.pricingCoverage else { return label }
+        // Never round a partial estimate up to 100%, even for very large totals.
+        let percent = min(entry.totals.unpriced ? 99.9 : 100, floor(coverage * 1000) / 10)
+        return label + "\n" + LFormat("价格覆盖率 %.1f%%", percent)
     }
 
     private func rankColor(_ rank: Int) -> Color {

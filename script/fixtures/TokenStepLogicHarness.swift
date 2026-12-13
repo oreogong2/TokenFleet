@@ -1079,7 +1079,8 @@ struct TokenStepLogicHarness {
         let enrollmentService = TeamSyncService(
             httpClient: enrollmentHTTP,
             credentialStore: enrollmentCredentials,
-            stateStore: enrollmentState
+            stateStore: enrollmentState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         let enrolled = try await enrollmentService.enroll(
             serverURL: "https://team.example.com",
@@ -1129,7 +1130,8 @@ struct TokenStepLogicHarness {
             credentialStore: badDerivationCredentials,
             stateStore: HarnessStateStore(
                 TeamSyncPersistentState(serverURL: "", devicePublicID: enrollmentPublicID)
-            )
+            ),
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try? await badDerivationService.enroll(
             serverURL: "https://team.example.com",
@@ -1157,7 +1159,8 @@ struct TokenStepLogicHarness {
         let syncService = TeamSyncService(
             httpClient: syncHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: syncState
+            stateStore: syncState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await syncService.synchronize(
             snapshot: UsageSnapshot(
@@ -1244,7 +1247,8 @@ struct TokenStepLogicHarness {
         let emptySnapshotService = TeamSyncService(
             httpClient: emptySnapshotHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: emptySnapshotState
+            stateStore: emptySnapshotState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await emptySnapshotService.synchronize(
             snapshot: .empty,
@@ -1276,7 +1280,8 @@ struct TokenStepLogicHarness {
         let partialSnapshotService = TeamSyncService(
             httpClient: partialSnapshotHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: partialSnapshotState
+            stateStore: partialSnapshotState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await partialSnapshotService.synchronize(
             snapshot: authoritativeSnapshot,
@@ -1312,7 +1317,8 @@ struct TokenStepLogicHarness {
         let missingSourceService = TeamSyncService(
             httpClient: missingSourceHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: missingSourceState
+            stateStore: missingSourceState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await missingSourceService.synchronize(
             snapshot: authoritativeSnapshot,
@@ -1366,7 +1372,8 @@ struct TokenStepLogicHarness {
         let legacyMarkerService = TeamSyncService(
             httpClient: legacyMarkerHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: legacyMarkerState
+            stateStore: legacyMarkerState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await legacyMarkerService.synchronize(
             snapshot: authoritativeSnapshot,
@@ -1403,7 +1410,8 @@ struct TokenStepLogicHarness {
         let unsafeDeletionService = TeamSyncService(
             httpClient: unsafeDeletionHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: unsafeDeletionState
+            stateStore: unsafeDeletionState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await unsafeDeletionService.synchronize(
             snapshot: .empty,
@@ -1439,7 +1447,8 @@ struct TokenStepLogicHarness {
             let transientService = TeamSyncService(
                 httpClient: transientHTTP,
                 credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-                stateStore: transientState
+                stateStore: transientState,
+                machineFingerprint: { String(repeating: "a", count: 64) }
             )
             _ = try? await transientService.synchronize(
                 snapshot: authoritativeSnapshot,
@@ -1487,7 +1496,8 @@ struct TokenStepLogicHarness {
         let rejectedService = TeamSyncService(
             httpClient: rejectedHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: rejectedState
+            stateStore: rejectedState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try? await rejectedService.synchronize(
             snapshot: UsageSnapshot(
@@ -1539,7 +1549,8 @@ struct TokenStepLogicHarness {
             let credentialService = TeamSyncService(
                 httpClient: credentialHTTP,
                 credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-                stateStore: credentialState
+                stateStore: credentialState,
+                machineFingerprint: { String(repeating: "a", count: 64) }
             )
             _ = try? await credentialService.synchronize(
                 snapshot: authoritativeSnapshot,
@@ -1577,7 +1588,8 @@ struct TokenStepLogicHarness {
         let retentionOnlyService = TeamSyncService(
             httpClient: retentionOnlyHTTP,
             credentialStore: HarnessCredentialStore(["server-device": "device-secret"]),
-            stateStore: retentionOnlyState
+            stateStore: retentionOnlyState,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         _ = try await retentionOnlyService.synchronize(
             snapshot: UsageSnapshot(

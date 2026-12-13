@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Source-directory overrides on a developer machine must not leak into fixtures.
+unset CODEX_HOME CLAUDE_CONFIG_DIR PASEO_HOME T3CODE_HOME GEMINI_CLI_HOME KIMI_SHARE_DIR KIMI_CODE_HOME
+unset CLINE_DATA_DIR CLINE_DIR COPILOT_HOME COPILOT_OTEL_FILE_EXPORTER_PATH DSH_HOME PI_CODING_AGENT_SESSION_DIR
+unset PI_CODING_AGENT_DIR OPENCLAW_HOME OPENCLAW_STATE_DIR TOKENTRACKER_GROK_HOME GROK_HOME QWEN_RUNTIME_DIR QWEN_HOME OPENCODE_DATA_DIR
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SWIFT_DIR="$ROOT_DIR/TokenStepSwift"
 TEST_ARCHITECTURE="${TOKENFLEET_SWIFT_TEST_ARCHITECTURE:-$(uname -m)}"
@@ -42,7 +47,7 @@ cat > "$OVERLAY_FILE" <<EOF
 }
 EOF
 
-swiftc \
+swiftc -D TOKENSTEP_TESTING \
   -target "$TEST_ARCHITECTURE-apple-macos14.0" \
   -vfsoverlay "$OVERLAY_FILE" \
   -Xcc -ivfsoverlay \
@@ -59,4 +64,4 @@ swiftc \
   "$SWIFT_DIR/Tests/Fixtures/CCSwitchProxyFixtureCheck.swift" \
   -o "$EXECUTABLE"
 
-"$EXECUTABLE"
+TOKENFLEET_TEST_APP_SUPPORT_ROOT="$BUILD_DIR/app-support" "$EXECUTABLE"

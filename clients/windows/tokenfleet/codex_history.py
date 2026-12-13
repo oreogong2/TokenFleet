@@ -5,6 +5,7 @@ See openai/codex: protocol/src/protocol.rs and rollout/src/rollout_file_name.rs.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import io
 import re
@@ -62,7 +63,32 @@ def ancestor_path(identifier, paths):
     matches = paths.get(identifier, ()) if isinstance(paths, dict) else (p for p in paths if rollout_id(p) == identifier)
     candidates = {p.resolve() for p in matches if not p.is_symlink()}
     candidates = {p for p in candidates if p.suffix != '.zst' or p.with_suffix('') not in candidates}
-    return next(iter(candidates)) if len(candidates) == 1 else None
+    if len(candidates) <= 1:
+        return next(iter(candidates), None)
+    # A mirrored home can contain the very same physical rollout. A matching
+    # name, metadata or first/last block alone is not evidence of equality.
+    ordered = sorted(candidates)
+    first = ordered[0]
+    try:
+        reference = None
+        snapshots = [(p, p.stat()) for p in ordered]
+        for path, before in snapshots:
+            if path.suffix != first.suffix or before.st_size != snapshots[0][1].st_size:
+                return None
+            digest = hashlib.sha256()
+            with path.open('rb') as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+            if reference is not None and reference != digest.digest():
+                return None
+            reference = digest.digest()
+        for path, before in snapshots:
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+                return None
+    except OSError:
+        return None
+    return first
 
 
 def source_lines(path):

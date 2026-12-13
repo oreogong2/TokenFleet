@@ -51,6 +51,29 @@ class CodexHistorySegmentsTests(unittest.TestCase):
         buckets, _ = self.collect(paths)
         return sum(sum(b[k] for k in ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')) for b in buckets)
 
+    def test_duplicate_parent_only_accepted_when_files_match(self):
+        old, base = self.write(ROOT, [event(100)])
+        new, _ = self.write(NEXT, [event(108)], base)
+        twin = self.root / 'extra' / old.name
+        twin.parent.mkdir()
+        twin.write_bytes(old.read_bytes())
+        self.assertEqual(self.total([old, new, twin]), 108)
+        self.assertEqual(self.total([twin, new, old]), 108)
+        twin.write_bytes(old.read_bytes().replace(b'100', b'101'))
+        self.assertNotEqual(twin.read_bytes(), old.read_bytes())
+        buckets, diag = self.collect([old, new, twin])
+        self.assertEqual(buckets, [])
+        self.assertEqual(diag.source_status['Codex'], 'incomplete_history_base')
+
+    def test_mirror_preserves_tail_after_counter_reset(self):
+        current, _ = self.write(ROOT, [event(100, '2026-11-15')])
+        mirror = self.root / 'other' / current.name
+        mirror.parent.mkdir()
+        mirror.write_bytes(current.read_bytes())
+        self.write(ROOT, [event(100, '2026-11-15'), event(10, '2026-11-16'), event(20)])
+        for paths in ([current, mirror], [mirror, current]):
+            self.assertEqual(self.total(paths), 120)
+
     def test_continuation_keeps_old_days_and_counts_only_new_delta(self):
         old, base = self.write(ROOT, [event(100, '2026-11-16')])
         new, _ = self.write(NEXT, [event(105), event(108)], base)

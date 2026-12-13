@@ -4,12 +4,13 @@ import SwiftUI
 @main
 struct AgentWorkCardRender {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         try validateIsolatedAppSupport()
         try validatePopoverNavigation()
         try seedAppSupport()
 
-        let appState = AppState()
+        let appState = AppState(renderFixtureOrigin: nil)
+        await appState.waitForInitialSnapshot()
         let outputURL = URL(
             fileURLWithPath: ProcessInfo.processInfo.environment["TOKENSTEP_AGENT_WORK_CARD_RENDER_PATH"]
                 ?? "/tmp/tokenstep-agent-work-card.png"

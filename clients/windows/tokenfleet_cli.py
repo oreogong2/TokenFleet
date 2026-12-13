@@ -15,7 +15,7 @@ from tokenfleet.collectors import (
     import_cursor_csv,
     remove_cursor_import,
 )
-from tokenfleet.constants import APP_VERSION, TASK_NAME
+from tokenfleet.constants import APP_VERSION, DEFAULT_HISTORY_DAYS, TASK_NAME
 from tokenfleet.credential import CredentialError, CredentialStore
 from tokenfleet.installation import (
     CommunityInstallationConfigStore,
@@ -279,7 +279,7 @@ def _experimental(args: argparse.Namespace, paths: ClientPaths) -> int:
         settings = store.load()
     value: dict[str, object] = {
         "enabled": settings.experimental_sources_enabled,
-        "history_backfill_days": 180,
+        "history_backfill_days": DEFAULT_HISTORY_DAYS,
         "scan_paths": experimental_scan_paths(default_source_home()),
         "privacy": "只提取结构化 usage；不保存、展示或上传 prompt、回复或代码正文",
     }

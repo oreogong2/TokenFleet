@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from .client import TokenFleetClient
 from .collectors import experimental_scan_paths, import_cursor_csv, remove_cursor_import
-from .constants import ACCOUNTING_TIMEZONE, LOCAL_DASHBOARD_HOST, LOCAL_DASHBOARD_PORT
+from .constants import ACCOUNTING_TIMEZONE, DEFAULT_HISTORY_DAYS, LOCAL_DASHBOARD_HOST, LOCAL_DASHBOARD_PORT
 from .credential import CredentialStore
 from .paths import ClientPaths, default_source_home
 from .settings import SettingsStore
@@ -95,12 +95,20 @@ def _rank_for_dashboard(
         return None, None
     with _RANK_CACHE_LOCK:
         now = time.time()
+        # A successful upload or a change of accounting day invalidates a
+        # cached position, even within the five-minute read budget.
+        synced_at = client.state_store.load().last_sync_at
+        if not isinstance(synced_at, str):
+            synced_at = None
+        day = int((now + 8 * 3600) // 86400)
         try:
             cached = json.loads(paths.rank_cache.read_text(encoding="utf-8"))
             if (
                 isinstance(cached, dict)
                 and type(cached.get("cached_at")) in (int, float)
-                and now - float(cached["cached_at"]) < RANK_CACHE_SECONDS
+                and 0 <= now - cached["cached_at"] < RANK_CACHE_SECONDS
+                and cached.get("day") == day
+                and cached.get("synced_at") == synced_at
                 and isinstance(cached.get("rank"), dict)
             ):
                 return cached["rank"], None
@@ -119,7 +127,7 @@ def _rank_for_dashboard(
             atomic_write(
                 paths.rank_cache,
                 json.dumps(
-                    {"cached_at": now, "rank": rank},
+                    {"cached_at": now, "day": day, "synced_at": synced_at, "rank": rank},
                     ensure_ascii=True,
                     sort_keys=True,
                     separators=(",", ":"),
@@ -130,21 +138,32 @@ def _rank_for_dashboard(
             return None, "暂时无法读取社群名次"
 
 
-def dashboard_data(paths: ClientPaths, client: TokenFleetClient) -> dict[str, Any]:
-    identity_error = None
+def _identity_error(client: TokenFleetClient) -> str | None:
     try:
         client.validate_machine_binding()
     except RuntimeError:
-        identity_error = "机器身份需要确认，请检查本机连接状态"
+        return "机器身份需要确认，请检查本机连接状态"
+    return None
+
+
+def dashboard_data(
+    paths: ClientPaths, client: TokenFleetClient, *, include_rank: bool = True
+) -> dict[str, Any]:
+    identity_error = _identity_error(client)
     settings = SettingsStore(paths.settings).load()
-    collection = client.preview(history_days=180)
+    collection = client.preview(history_days=DEFAULT_HISTORY_DAYS)
     # The accounting timezone is fixed at UTC+8; converting from the instant
     # prevents the Windows system timezone from changing TokenFleet day keys.
     today = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).date()
     today_key = today.isoformat()
     week_start = today - timedelta(days=today.weekday())
-    week_days = {(week_start + timedelta(days=offset)).isoformat() for offset in range(7)}
-    rank, rank_error = _rank_for_dashboard(paths, client) if identity_error is None else (None, identity_error)
+    week_days = {(week_start + timedelta(days=offset)).isoformat() for offset in range(today.weekday() + 1)}
+    start_day = (today - timedelta(days=DEFAULT_HISTORY_DAYS - 1)).isoformat()
+    active_days = {b["date"] for b in collection.buckets
+                   if start_day <= b["date"] <= today_key and _bucket_total(b) > 0}
+    rank, rank_error = None, identity_error
+    if include_rank and not identity_error:
+        rank, rank_error = _rank_for_dashboard(paths, client)
     state = client.state_store.load()
     return {
         "sync": {
@@ -158,6 +177,11 @@ def dashboard_data(paths: ClientPaths, client: TokenFleetClient) -> dict[str, An
         "timezone": ACCOUNTING_TIMEZONE,
         "today": _period_summary(collection.buckets, {today_key}),
         "week": _period_summary(collection.buckets, week_days),
+        "history": {
+            "days": DEFAULT_HISTORY_DAYS,
+            "active_days": len(active_days),
+            "total_tokens": sum(_bucket_total(b) for b in collection.buckets if b["date"] in active_days),
+        },
         "rank": rank,
         "rank_error": rank_error,
         "experimental": {
@@ -267,11 +291,23 @@ def dashboard_handler_class(
                     hashlib.sha256,
                 ).hexdigest()
                 self._send_json(200, {"ok": True, "proof": proof})
-            elif self.path == "/api/data":
+            elif self.path in ("/api/local", "/api/data"):
                 try:
-                    self._send_json(200, dashboard_data(paths, client_factory(paths)))
+                    self._send_json(200, dashboard_data(
+                        paths, client_factory(paths), include_rank=self.path == "/api/data"
+                    ))
                 except RuntimeError:
                     self._send_json(503, {"error": "本机统计暂时不可用"})
+            elif self.path == "/api/rank":
+                try:
+                    client = client_factory(paths)
+                    error = _identity_error(client)
+                    rank = None
+                    if not error:
+                        rank, error = _rank_for_dashboard(paths, client)
+                    self._send_json(200, {"rank": rank, "rank_error": error})
+                except RuntimeError:
+                    self._send_json(503, {"error": "暂时无法读取社群名次"})
             elif self.path in ("/", "/index.html"):
                 self._send_asset("index.html", "text/html; charset=utf-8")
             elif self.path == "/app.js":

@@ -117,6 +117,18 @@ def signed_headers(
     return headers
 
 
+_MODEL_PATH = re.compile(r"^(?:[\\/]|(?:~|[a-z]:|file:)[\\/])", re.I | re.ASCII)
+
+
+LOCAL_PATH_MODEL = "local-path-model"
+
+
+def redact_model_path(value: str) -> str:
+    # Model IDs can be paths to local weights. Never expose even the basename.
+    # A provider-qualified ID such as vendor/model is still a public label.
+    return LOCAL_PATH_MODEL if _MODEL_PATH.match(value.lstrip()) else value
+
+
 def validate_label(value: str) -> str:
     if not isinstance(value, str):
         raise ProtocolError("usage label is invalid")
@@ -156,6 +168,8 @@ def validate_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError("usage bucket timezone is invalid")
     validate_label(bucket["tool"])
     validate_label(bucket["model"])
+    if redact_model_path(bucket["model"]) != bucket["model"]:
+        raise ProtocolError("usage model must not contain a local path")
     if bucket["source"] != "local" or bucket["completeness"] != "exact":
         raise ProtocolError("usage bucket source or completeness is invalid")
     counts = [

@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import hashlib
 import hmac
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tokenfleet.collectors import CollectionDiagnostics, CollectionResult
+from tokenfleet.state import StateStore
 from tokenfleet.local_dashboard import (
     ACTION_TOKEN_HEADER,
     HEALTH_CHALLENGE_HEADER,
@@ -51,6 +53,82 @@ def _request(handler: type, raw_request: bytes) -> tuple[int, bytes]:
 
 
 class LocalDashboardTests(unittest.TestCase):
+    def test_local_summary_never_waits_for_rank_and_rank_never_scans(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = SimpleNamespace(settings=root / "settings", credential=root / "credential",
+                                    cursor_usage=root / "cursor", rank_cache=root / "rank")
+            paths.credential.touch()
+            client = mock.Mock()
+            client.state_store = StateStore(root / "state")
+            client.preview.return_value = CollectionResult([], CollectionDiagnostics())
+            client.community_rank.side_effect = RuntimeError("offline")
+            handler = dashboard_handler_class(paths, port=8765, client_factory=lambda _: client,
+                                              action_token="A" * 43)
+
+            def read(endpoint: str) -> dict:
+                status, response = _request(handler, (
+                    f"GET /api/{endpoint} HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n").encode())
+                self.assertEqual(status, 200)
+                return json.loads(response.split(b"\r\n\r\n", 1)[1])
+
+            self.assertEqual(read("local")["history"], {"days": 365, "active_days": 0, "total_tokens": 0})
+            client.community_rank.assert_not_called()
+            self.assertTrue(read("rank")["rank_error"])
+            client.preview.assert_called_once_with(history_days=365)
+            client.validate_machine_binding.side_effect = RuntimeError("identity")
+            self.assertIn("机器身份", read("rank")["rank_error"])
+            client.community_rank.assert_called_once()
+
+    def test_year_counts_only_recorded_dates_and_rank_follows_new_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = SimpleNamespace(settings=root / "settings", credential=root / "credential",
+                                    cursor_usage=root / "cursor", rank_cache=root / "rank")
+            paths.credential.touch()
+            client = mock.Mock()
+            client.state_store = StateStore(root / "state")
+            today = datetime.now(timezone(timedelta(hours=8))).date()
+            buckets = [
+                {"date": (today - timedelta(days=offset)).isoformat(), "tool": "Codex",
+                 "model": model, "input_tokens": n, "output_tokens": 0,
+                 "cache_read_tokens": 0, "cache_write_tokens": 0}
+                for offset, model, n in [(365, "a", 1000), (364, "a", 20), (0, "a", 3),
+                                         (0, "b", 4), (25, "c", 0), (-1, "a", 99)]
+            ]
+            client.preview.return_value = CollectionResult(buckets, CollectionDiagnostics())
+            client.community_rank.return_value = {"rank": 2, "total_entries": 2, "metric_value": "7",
+                                                   "primary_tool": "Codex", "primary_model": "b"}
+            initial = dashboard_data(paths, client)
+            self.assertEqual(initial["week"]["total_tokens"], 7)
+            self.assertEqual(initial["history"], {"days": 365, "active_days": 2, "total_tokens": 27})
+            self.assertEqual(initial["rank"]["rank"], 2)
+            state = client.state_store.load()
+            state.last_sync_at = "2026-12-13T01:02:03Z"
+            client.state_store.save(state)
+            client.community_rank.return_value["rank"] = 1
+            self.assertEqual(dashboard_data(paths, client)["rank"]["rank"], 1)
+            self.assertEqual(client.community_rank.call_count, 2)
+
+    def test_cached_rank_expires_at_shanghai_midnight(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = SimpleNamespace(settings=root / "settings", credential=root / "credential",
+                                    cursor_usage=root / "cursor", rank_cache=root / "rank")
+            paths.credential.touch()
+            client = mock.Mock()
+            client.state_store = StateStore(root / "state")
+            client.preview.return_value = CollectionResult([], CollectionDiagnostics())
+            client.community_rank.return_value = {"rank": 4, "total_entries": 5, "metric_value": "9",
+                                                   "primary_tool": "Codex", "primary_model": "a"}
+            midnight = datetime(2026, 12, 12, 16, tzinfo=timezone.utc).timestamp()
+            with mock.patch("tokenfleet.local_dashboard.time.time", return_value=midnight - 1):
+                self.assertEqual(dashboard_data(paths, client)["rank"]["rank"], 4)
+            client.community_rank.return_value["rank"] = 2
+            with mock.patch("tokenfleet.local_dashboard.time.time", return_value=midnight):
+                self.assertEqual(dashboard_data(paths, client)["rank"]["rank"], 2)
+            self.assertEqual(client.community_rank.call_count, 2)
+
     def test_add_device_code_requires_local_authorization_and_no_store(self) -> None:
         paths = SimpleNamespace()
         client = mock.Mock()
@@ -128,7 +206,7 @@ class LocalDashboardTests(unittest.TestCase):
 
             value = dashboard_data(paths, client)
 
-            client.preview.assert_called_once_with(history_days=180)
+            client.preview.assert_called_once_with(history_days=365)
             self.assertEqual(value["today"]["total_tokens"], 20)
             self.assertEqual(value["week"]["tools"], {"Codex": 20})
             self.assertEqual(value["week"]["models"], {"gpt-5": 20})

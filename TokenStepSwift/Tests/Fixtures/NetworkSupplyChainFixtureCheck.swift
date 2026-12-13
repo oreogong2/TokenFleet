@@ -517,7 +517,8 @@ private struct NetworkSupplyChainFixtureCheck {
         let service = TeamSyncService(
             httpClient: http,
             credentialStore: DisabledTeamSyncCredentialStore(),
-            stateStore: EmptyTeamSyncStateStore()
+            stateStore: EmptyTeamSyncStateStore(),
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         do {
             _ = try await service.enroll(
@@ -546,7 +547,8 @@ private struct NetworkSupplyChainFixtureCheck {
         let service = TeamSyncService(
             httpClient: http,
             credentialStore: credentialStore,
-            stateStore: stateStore
+            stateStore: stateStore,
+            machineFingerprint: { String(repeating: "a", count: 64) }
         )
         let state = try await service.enroll(
             serverURL: "https://community.example",

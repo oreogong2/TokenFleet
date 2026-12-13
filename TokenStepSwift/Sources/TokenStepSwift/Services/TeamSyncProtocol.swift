@@ -3,7 +3,7 @@ import Foundation
 
 enum TeamSyncProtocolConfiguration {
     static let schemaVersion = 1
-    static let collectorVersion = "0.2.6"
+    static let collectorVersion = "0.2.7"
     static let additionalDevicePath = "/api/v1/devices/me/enrollment-tokens"
     static let enrollmentPath = "/api/v1/devices/enroll"
     static let dailyUsagePath = "/api/v1/usage/daily"
@@ -803,7 +803,7 @@ enum TeamSyncProtocolError: LocalizedError, Equatable {
         case .credentialsUnavailable:
             return L("无法从钥匙串读取设备凭证，请重新连接。")
         case .credentialStoreTemporarilyUnavailable:
-            return L("钥匙串暂时不可用，尚未发送数据，稍后会自动重试。")
+            return L("钥匙串暂时不可用，请检查系统授权提示。用量已保存在本机，稍后会自动重试。")
         case .secureCredentialStorageUnavailable:
             return L("当前构建未启用安全凭据存储，社群榜同步保持关闭。")
         case .stateUnavailable:
@@ -944,6 +944,10 @@ enum TeamSyncProtocol {
     ) throws -> URLRequest {
         let serverURL = try normalizedServerURL(rawServerURL)
         let endpoint = try endpointURL(serverURL: serverURL, path: TeamSyncProtocolConfiguration.dailyUsagePath)
+        // Also cover callers replaying an already-built pre-upgrade payload.
+        guard !payload.buckets.contains(where: {
+            UsageModelPrivacy.isPath($0.model.trimmingCharacters(in: .whitespacesAndNewlines))
+        }) else { throw TeamSyncProtocolError.invalidBucket }
         let body = try encodedJSON(payload)
         let headers = signedHeaders(
             deviceID: deviceID,
@@ -1268,6 +1272,7 @@ enum TeamSyncProtocol {
               (1...128).contains(bucket.model.unicodeScalars.count),
               bucket.tool == trimmedTool,
               bucket.model == trimmedModel,
+              !UsageModelPrivacy.isPath(trimmedModel),
               !bucket.date.contains(separator),
               !bucket.timezone.contains(separator),
               !bucket.tool.contains(separator),

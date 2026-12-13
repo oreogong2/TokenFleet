@@ -514,6 +514,33 @@ def test_public_projection_exact_only_norm_cost_and_privacy_contract(harness) ->
     assert public_price["public_estimate"] is True
 
 
+def test_legacy_model_paths_stay_private_across_public_projections(harness) -> None:
+    _enable_alpha_public_board(harness)
+    person = _create_participant(harness, display_name="本机模型", public_profile_enabled=True)
+    device = _enroll_participant(harness, person)
+    paths = ["/Users/example/private/one", "~/private/two", r"\\private\share\three",
+             r"C:\private\four", "d:/private/five", "FiLe:///private/six"]
+    labels = paths + ["vendor/model", "local-path-model"]
+    uploaded = harness.signed_post(device, harness.usage_payload(
+        buckets=[_bucket(harness, model=model) for model in labels]))
+    assert uploaded.status_code == 200
+    public_id = person["participant"]["public_id"]
+    for endpoint in ("capabilities", "priced-leaderboard", f"priced-members/{public_id}"):
+        response = harness.client.get(f"/api/v1/public/{endpoint}")
+        assert response.status_code == 200
+        assert "private" not in response.text.lower()
+    expected = ["local-path-model", "vendor/model"]
+    catalog = harness.client.get("/api/v1/public/capabilities").json()
+    assert catalog["models"] == catalog["model_keys"] == expected
+    board = harness.client.get("/api/v1/public/leaderboard", params={"model": expected[0]}).json()
+    assert board["available_models"] == board["available_model_keys"] == expected
+    assert board["entries"][0]["primary_model"] == expected[0]
+    assert board["entries"][0]["metric_value"] == str(330 * (len(paths) + 1))
+    assert harness.client.get("/api/v1/public/leaderboard", params={"model": paths[0]}).status_code == 422
+    with harness.session_factory() as session:
+        assert set(session.scalars(select(DailyUsage.model).where(DailyUsage.device_id == device.id))) == set(labels)
+
+
 def test_public_model_projection_merges_case_variants_without_rewriting_ledger(
     harness,
 ) -> None:
@@ -1226,6 +1253,58 @@ def test_public_periods_filters_and_daily_trend(harness) -> None:
     assert today_other["entries"][0]["metric_value"] == "50"
 
 
+def test_public_365d_includes_today_and_every_recorded_day(harness, monkeypatch) -> None:
+    _enable_alpha_public_board(harness)
+    _create_price(harness, model="annual-model", public_estimate=True)
+    created = _create_participant(harness)
+    device = _enroll_participant(harness, created)
+    public_id = created["participant"]["public_id"]
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    # The organization has crossed midnight while UTC is still on yesterday.
+    now = datetime.combine(today, datetime.min.time(), ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(public_projection, "utcnow", lambda: now.astimezone(timezone.utc))
+
+    # Sparse dates include both ends of the window and exceed the all-time cap.
+    dates = [today - timedelta(days=offset) for offset in range(364, -1, -2)]
+    buckets = [
+        _bucket(
+            harness,
+            usage_date=day,
+            model="annual-model",
+            input_tokens=1,
+            output_tokens=1,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+        )
+        for day in [today - timedelta(days=365), *dates, today + timedelta(days=1)]
+    ]
+    uploaded = harness.signed_post(device, harness.usage_payload(buckets=buckets))
+    assert uploaded.status_code == 200, uploaded.text
+
+    for prefix, metric, per_day in (("", "tokens", 2), ("priced-", "cost", 3)):
+        params = {"period": "365d", "metric": metric, "model": "annual-model"}
+        board = harness.client.get(f"/api/v1/public/{prefix}leaderboard", params=params)
+        member = harness.client.get(
+            f"/api/v1/public/{prefix}members/{public_id}", params=params
+        )
+        assert board.status_code == member.status_code == 200
+        leaderboard, detail = board.json(), member.json()
+        for response in (leaderboard, detail):
+            assert response["period"] == "365d"
+            assert response["start_date"] == dates[0].isoformat()
+            assert response["end_date"] == today.isoformat()
+        entry = leaderboard["entries"][0]
+        expected = str(per_day * len(dates))
+        assert entry["metric_value"] == detail["metric_value"] == expected
+        assert entry["rank"] == detail["rank"] == 1
+        assert [row["date"] for row in detail["daily_trend"]] == [
+            day.isoformat() for day in dates
+        ]
+        if metric == "cost":
+            assert detail["metric_currency"] == "USD"
+            assert detail["totals"]["priced_tokens"] == str(2 * len(dates))
+
+
 def test_public_daily_trend_is_limited_to_most_recent_100_days(harness) -> None:
     _enable_alpha_public_board(harness)
     created = _create_participant(harness, public_profile_enabled=True)
@@ -1352,6 +1431,12 @@ def test_visibility_disable_device_history_and_tenant_enumeration_boundaries(
         response = harness.client.get(f"/api/v1/public/members/{identifier}")
         assert response.status_code == 404
         assert response.json() == expected_404
+        annual = harness.client.get(
+            f"/api/v1/public/priced-members/{identifier}",
+            params={"period": "365d", "metric": "cost"},
+        )
+        assert annual.status_code == 404
+        assert annual.json() == expected_404
 
     participant_id = alpha["participant"]["id"]
     hidden_update = harness.client.patch(
@@ -1663,6 +1748,14 @@ def test_public_scan_limit_applies_before_caller_controlled_filters(harness) -> 
     )
     assert detail_over_limit.status_code == 503
     assert detail_over_limit.json() == broad.json()
+    public_id = participant["participant"]["public_id"]
+    for endpoint in ("priced-leaderboard", f"priced-members/{public_id}"):
+        annual = harness.client.get(
+            f"/api/v1/public/{endpoint}",
+            params={"period": "365d", "metric": "cost", "model": "scan-a"},
+        )
+        assert annual.status_code == 503
+        assert annual.json() == broad.json()
 
     # Once the complete unfiltered candidate scope fits, caller filters execute
     # normally and cannot turn an unbounded scan into a false zero-row result.

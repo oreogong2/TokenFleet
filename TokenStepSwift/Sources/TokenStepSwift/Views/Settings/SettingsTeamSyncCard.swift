@@ -62,7 +62,7 @@ struct SettingsTeamSyncCard: View {
                             || enrollmentToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || isScreenshotRendering
                             || appState.communityServerOrigin == nil
-                            || !TeamSyncCredentialStorageAvailability.isAvailable
+                            || !appState.credentialStorageAvailable
                     )
                 }
             }
@@ -82,7 +82,7 @@ struct SettingsTeamSyncCard: View {
                         get: { effectiveSyncEnabled },
                         set: { appState.setTeamSyncEnabled($0) }
                     ))
-                    .disabled(!appState.isCommunitySyncEnrollmentCompatible || !TeamSyncCredentialStorageAvailability.isAvailable)
+                    .disabled(!appState.isCommunitySyncEnrollmentCompatible || !appState.credentialStorageAvailable)
                 }
                 .padding(.vertical, 8)
                 TeamSyncSettingRow(label: L("失败重试"), detail: L("指数退避，不阻塞本地统计"), value: appState.teamSyncState?.automaticRetryStopped == true ? L("自动重试已停止") : L("自动"))
@@ -94,7 +94,7 @@ struct SettingsTeamSyncCard: View {
                     Button {
                         appState.syncTeamUsage(force: true)
                     } label: {
-                        Text(appState.isTeamSyncing ? L("同步中") : L("立即同步"))
+                        Text(manualSyncTitle)
                             .font(.system(size: 8, weight: .heavy)).frame(width: 76, height: 28)
                     }
                     .buttonStyle(SettingsPrimaryButtonStyle())
@@ -184,10 +184,10 @@ struct SettingsTeamSyncCard: View {
 
     @ViewBuilder
     private var buildStatusNotice: some View {
-        if !TeamSyncCredentialStorageAvailability.isAvailable || appState.communityServerOrigin == nil {
+        if !appState.credentialStorageAvailable || appState.communityServerOrigin == nil {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(!TeamSyncCredentialStorageAvailability.isAvailable
+                Text(!appState.credentialStorageAvailable
                      ? L("当前源码构建未启用安全凭据存储，社群同步保持关闭。")
                      : L("当前源码构建未配置有效社群服务器，社群同步不可用。"))
                     .font(.system(size: 8, weight: .semibold))
@@ -241,11 +241,11 @@ struct SettingsTeamSyncCard: View {
                     ScreenshotSafeToggle(isOn: Binding(
                         get: {
                             appState.settings.teamSyncEnabled
-                                && TeamSyncCredentialStorageAvailability.isAvailable
+                                && appState.credentialStorageAvailable
                         },
                         set: { appState.setTeamSyncEnabled($0) }
                     ))
-                    .disabled(!TeamSyncCredentialStorageAvailability.isAvailable)
+                    .disabled(!appState.credentialStorageAvailable)
                 }
 
                 StatusLine(
@@ -269,7 +269,7 @@ struct SettingsTeamSyncCard: View {
                     Button {
                         appState.syncTeamUsage(force: true)
                     } label: {
-                        Text(appState.isTeamSyncing ? L("同步中") : L("立即同步"))
+                        Text(manualSyncTitle)
                             .font(.caption.weight(.heavy))
                             .frame(width: 88, height: 34)
                     }
@@ -278,7 +278,7 @@ struct SettingsTeamSyncCard: View {
                         appState.isTeamSyncing
                             || !effectiveSyncEnabled
                             || !canManuallySync
-                            || !TeamSyncCredentialStorageAvailability.isAvailable
+                            || !appState.credentialStorageAvailable
                     )
 
                     Button {
@@ -345,7 +345,7 @@ struct SettingsTeamSyncCard: View {
                         || enrollmentToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || isScreenshotRendering
                         || appState.communityServerOrigin == nil
-                        || !TeamSyncCredentialStorageAvailability.isAvailable
+                        || !appState.credentialStorageAvailable
                 )
 
                 Text(L("确认后会立即上传当前可验证的历史日汇总，并持续在后台同步。"))
@@ -406,11 +406,18 @@ struct SettingsTeamSyncCard: View {
     private var effectiveSyncEnabled: Bool {
         appState.settings.teamSyncEnabled
             && appState.isCommunitySyncEnrollmentCompatible
-            && TeamSyncCredentialStorageAvailability.isAvailable
+            && appState.credentialStorageAvailable
+    }
+
+    private var manualSyncTitle: String {
+        guard appState.hasUsageSnapshot else { return appState.usageStatusText }
+        if appState.isTeamSyncing { return L("同步中") }
+        return L("立即同步")
     }
 
     private var canManuallySync: Bool {
-        TeamSyncManualRetryPolicy.allowsForceRetry(
+        appState.hasUsageSnapshot && !appState.isRefreshing && !isScreenshotRendering
+            && TeamSyncManualRetryPolicy.allowsForceRetry(
             automaticRetryStopped:
                 appState.teamSyncState?.automaticRetryStopped == true,
             terminalReason: appState.teamSyncState?.terminalReason

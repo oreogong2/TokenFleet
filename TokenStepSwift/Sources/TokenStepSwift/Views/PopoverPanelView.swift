@@ -37,7 +37,13 @@ struct PopoverPanelView: View {
                 .font(.caption.weight(.bold)).foregroundStyle(.orange)
                 .padding(.horizontal, 18).padding(.vertical, 8)
             }
-            PopoverTodayRingCard()
+            if appState.hasUsageSnapshot {
+                PopoverTodayRingCard()
+            } else if appState.isLoadingSnapshot || appState.isRefreshing {
+                ProgressView().frame(minHeight: 100)
+            } else {
+                Text(appState.usageStatusText).foregroundStyle(.secondary).frame(minHeight: 100)
+            }
             if appState.settings.showCodexQuota {
                 PopoverQuotaCard()
             }
@@ -49,13 +55,16 @@ struct PopoverPanelView: View {
             PopoverFooterView()
         }
         .frame(width: 625)
-        .background(Color.tokenSurface)
         .clipShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 25, style: .continuous)
+                .fill(Color.tokenSurface)
+                .shadow(color: Color.black.opacity(0.24), radius: 34, x: 0, y: 20)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 25, style: .continuous)
                 .stroke(Color.black.opacity(0.12))
         )
-        .shadow(color: Color.black.opacity(0.24), radius: 34, x: 0, y: 20)
         .id(appState.appearanceID)
         .onAppear {
             if !isScreenshotRendering {
@@ -78,9 +87,9 @@ struct PopoverPanelView: View {
             Spacer()
             HStack(spacing: 6) {
                 Circle()
-                    .fill(appState.isRefreshing ? Color.secondary.opacity(0.68) : Color.tokenGreen)
+                    .fill(appState.isRefreshing || !appState.hasUsageSnapshot ? Color.secondary.opacity(0.68) : Color.tokenGreen)
                     .frame(width: 7, height: 7)
-                Text(appState.isRefreshing ? L("同步中") : L("已同步"))
+                Text(appState.usageStatusText)
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(Color.tokenInk.opacity(0.72))
             }
@@ -99,6 +108,7 @@ struct PopoverPanelView: View {
                     copyPopoverAction: copyPopoverScreenshot,
                     savePopoverAction: savePopoverScreenshot
                 )
+                .disabled(!appState.hasUsageSnapshot)
             }
         }
         .padding(.horizontal, 18)
