@@ -19,6 +19,11 @@ export const SUPPORTED_TOOL_CATALOG = Object.freeze([
   { label: "dsh", displayName: "dsh", note: "实验来源" },
   { label: "Pi", displayName: "Pi", note: "实验来源" },
   { label: "OpenClaw", displayName: "OpenClaw", note: "实验来源" },
+  { label: "Gemini CLI", displayName: "Gemini CLI", note: "实验来源" },
+  { label: "MiMo Code", displayName: "MiMo Code", note: "实验来源" },
+  { label: "MiniMax Code", displayName: "MiniMax Code", note: "实验来源" },
+  { label: "Roo Code", displayName: "Roo Code", note: "实验来源" },
+  { label: "Kilo Code", displayName: "Kilo Code", note: "旧版扩展 · 实验来源" },
 ]);
 
 const slots = new Map();

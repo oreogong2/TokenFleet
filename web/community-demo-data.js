@@ -14,9 +14,9 @@ const NAMES = [
 ];
 
 const DEMO_COMBINATIONS = [
-  { tool: "Codex", model: "gpt-5.6-sol" },
+  { tool: "Codex", model: "gpt-6.3-astra" },
   { tool: "Claude Code", model: "claude-opus-4.1" },
-  { tool: "Codex", model: "gpt-5.2-codex" },
+  { tool: "Gemini CLI", model: "gemini-4-neon" },
   { tool: "Claude Code", model: "claude-sonnet-4" },
   { tool: "CC Switch", model: "kimi-k2" },
   { tool: "CC Switch", model: "deepseek-v3" },
@@ -96,7 +96,11 @@ function publicEntry(record, metric) {
     primary_model: record.model,
     primary_model_tokens: primaryTokens,
     model_count: 2,
-    totals: { ...record.totals },
+    totals: {
+      ...record.totals,
+      priced_tokens: record.totals.unpriced ? "0" : record.totals.total_tokens,
+      priced_costs_microunits: record.totals.unpriced ? {} : { USD: record.totals.estimated_cost_microunits },
+    },
   };
 }
 
@@ -236,6 +240,20 @@ export function createCommunityDemoApi({ empty = false, locationRef = globalThis
     if (slow) await pause(300);
   };
   return {
+    async prices() {
+      // Public standard-rate examples for the isolated demo only.
+      return {
+        schema_version: 1, basis: "standard_api_equivalent",
+        prices: [
+          ["gpt-6.3-astra", "8", "40", "0.40"], ["gemini-4-carbon", "4", "20", "0.20"],
+          ["gemini-4-neon", "3", "15", "0.15"], ["gemini-4-hydrogen", "1.50", "7.50", "0.075"],
+        ].map(([model, input, output, read]) => ({
+          tool: "*", model, currency: "USD", effective_from: "2026-12-13",
+          input_per_million: input, output_per_million: output,
+          cache_read_per_million: read, cache_write_per_million: null,
+        })),
+      };
+    },
     async capabilities() {
       await delay("capabilities");
       return {
@@ -246,7 +264,7 @@ export function createCommunityDemoApi({ empty = false, locationRef = globalThis
         models_total: MODELS.length,
         partial: false,
         timezone: "Asia/Shanghai",
-        end_date: "2026-08-09",
+        end_date: "2026-12-13",
       };
     },
     async leaderboard(filters = {}) {
@@ -271,7 +289,7 @@ export function createCommunityDemoApi({ empty = false, locationRef = globalThis
       return {
         period: filters.period || "today",
         metric,
-        generated_at: "2026-08-09T12:00:00Z",
+        generated_at: "2026-12-13T01:30:00Z",
         available_tools: [...TOOLS],
         available_models: [...MODELS],
         available_model_keys: MODELS.map((model) => model.toLowerCase()),

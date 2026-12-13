@@ -2,7 +2,7 @@ import {
   compareTokenValues,
   formatMicrounitAmount,
   toTokenBigInt,
-} from "./server-adapter.js?v=batch1-sync-cost-1";
+} from "./server-adapter.js?v=rank-365-1";
 
 export const PUBLIC_PERIODS = Object.freeze([
   ["today", "今天"],
@@ -11,6 +11,7 @@ export const PUBLIC_PERIODS = Object.freeze([
   ["7d", "近 7 天"],
   ["30d", "近 30 天"],
   ["90d", "近 90 天"],
+  ["365d", "近 365 天"],
   ["all", "全部"],
 ]);
 
@@ -339,6 +340,8 @@ export function normalizePublicLeaderboard(payload = {}, rawFilters = {}) {
     availableTools,
     availableModels,
     availableModelKeys,
+    startDate: /^\d{4}-\d{2}-\d{2}$/.test(payload.start_date) ? payload.start_date : "",
+    endDate: /^\d{4}-\d{2}-\d{2}$/.test(payload.end_date) ? payload.end_date : "",
     generatedAt: text(payload.generated_at),
     mixedTimezones: payload.mixed_timezones === true,
     timezoneWarning: text(payload.timezone_warning),
@@ -367,7 +370,9 @@ export function parseCommunityRoute(locationRef = globalThis.location) {
   const hashRoute = rawHash.startsWith("#/") ? rawHash.slice(1) : "";
   const candidate = hashRoute || pathname;
   const [routePath, query = ""] = candidate.split("?");
-  const params = new URLSearchParams(query || String(locationRef.search || "").replace(/^\?/, ""));
+  // A hash navigation to the default filters (#/rank) explicitly clears
+  // any period, metric or model carried in the original shared URL.
+  const params = new URLSearchParams(hashRoute ? query : String(locationRef.search || "").replace(/^\?/, ""));
 
   if (["/rank", "/community"].includes(routePath) || ["rank", "community"].includes(params.get("view"))) {
     return { kind: "leaderboard", filters: sanitizePublicFilters(Object.fromEntries(params)) };

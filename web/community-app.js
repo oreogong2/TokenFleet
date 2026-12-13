@@ -1,5 +1,7 @@
-import { createCommunityApiClient } from "./community-api.js?v=batch1-sync-cost-1";
+import { priceLookup, publicRateRows, renderRateTable } from "./community-prices.js?v=rank-365-1";
+import { createCommunityApiClient } from "./community-api.js?v=rank-365-1";
 import {
+  PUBLIC_DISTRIBUTION_LIMIT,
   PUBLIC_METRICS,
   PUBLIC_PERIODS,
   communityHref,
@@ -10,15 +12,15 @@ import {
   normalizePublicMemberDetail,
   publicMetricValue,
   sanitizePublicFilters,
-} from "./community-contract.js?v=batch1-sync-cost-1";
+} from "./community-contract.js?v=rank-365-1";
 import {
   SUPPORTED_TOOL_CATALOG,
   communityCapabilitiesState,
   loadCommunityCapabilities,
-} from "./community-capabilities.js?v=batch1-sync-cost-1";
-import { createCommunityDemoApi } from "./community-demo-data.js?v=batch1-sync-cost-1";
-import { buildCommunityPosterModel, createCommunityPosterArtifact } from "./community-poster.js?v=beta8-canvas-preview-copy";
-import { formatTokenCount, toTokenBigInt, tokenRatio } from "./server-adapter.js?v=batch1-sync-cost-1";
+} from "./community-capabilities.js?v=rank-365-1";
+import { createCommunityDemoApi } from "./community-demo-data.js?v=rank-365-1";
+import { buildCommunityPosterModel, createCommunityPosterArtifact } from "./community-poster.js?v=rank-365-1";
+import { formatMicrounitAmount, formatTokenCount, toTokenBigInt, tokenRatio } from "./server-adapter.js?v=rank-365-1";
 
 const COMMUNITY_SHARE_GRANT = /^[A-Za-z0-9_-]{43,128}$/;
 const COMMUNITY_PUBLIC_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -136,17 +138,32 @@ function filterHref(filters, route, name, value) {
 
 function filterGroup(label, name, values, current, filters, route, emptyLabel = "") {
   const namedOptions = [...new Set([current, ...(Array.isArray(values) ? values : [])].filter(Boolean))]
-    .map((value) => [value, value]);
-  const options = emptyLabel
-    ? [["", emptyLabel], ...namedOptions]
-    : values;
-  return `<div class="community-filter-group" role="group" aria-label="${escapeHTML(label)}"><strong>${escapeHTML(label)}</strong><div>${options.map(([value, optionLabel]) => `<a href="${filterHref(filters, route, name, value)}" ${current === value ? 'aria-current="true"' : ""}>${escapeHTML(optionLabel)}</a>`).join("")}</div></div>`;
+    .map(value => [value, value]);
+  const options = emptyLabel ? [["", emptyLabel], ...namedOptions] : values;
+  const collapsed = emptyLabel && options.length > 7;
+  const links = options.map(([value, optionLabel], index) => {
+    const href = filterHref(filters, route, name, value);
+    const compact = value ? optionLabel : name === "tool" ? "不限工具" : "不限模型";
+    return `<a href="${href}" aria-label="${escapeHTML(optionLabel)}" ${current === value ? 'aria-current="true"' : ""}
+      ${emptyLabel && value ? `data-option="${escapeHTML(searchIdentity(value))}"` : ""}
+      ${collapsed && index > 5 ? "hidden" : ""}>${escapeHTML(compact)}</a>`;
+  }).join("");
+  const more = collapsed ? `<button type="button" data-expand-options aria-expanded="false">展开全部 ${namedOptions.length} 项</button>
+    <input type="search" hidden data-find-option aria-label="搜索本期${label}" placeholder="搜索${label}" autocomplete="off">
+    <small hidden role="status">没有匹配项</small>` : "";
+  return `<div class="community-filter-group rank-filter-${name}" role="group" aria-label="${escapeHTML(label)}"><strong>${escapeHTML(label)}</strong><div>${links}${more}</div></div>`;
 }
 
 function filterForm(filters, route, { tools = [], models = [] } = {}) {
-  const toolLabel = tools.length ? `不限工具 · 本期有数据 ${tools.length} 种` : "不限工具";
-  const modelLabel = models.length ? `不限模型 · 本期有数据 ${models.length} 种` : "不限模型";
-  return `<nav class="community-filters" aria-label="排行榜筛选">${filterGroup("日期", "period", PUBLIC_PERIODS, filters.period, filters, route)}${filterGroup("口径", "metric", PUBLIC_METRICS, filters.metric, filters, route)}${filterGroup("工具", "tool", tools, filters.tool, filters, route, toolLabel)}${filterGroup("模型", "model", models, filters.model, filters, route, modelLabel)}</nav>`;
+  const countLabel = values => values.length >= PUBLIC_DISTRIBUTION_LIMIT ? `至少 ${values.length}` : values.length;
+  const toolLabel = tools.length ? `不限工具 · 本期有数据 ${countLabel(tools)} 种` : "不限工具";
+  const modelLabel = models.length ? `不限模型 · 本期有数据 ${countLabel(models)} 种` : "不限模型";
+  return `<nav class="community-filters" aria-label="排行榜筛选">
+    ${filterGroup("日期", "period", PUBLIC_PERIODS, filters.period, filters, route)}
+    ${route.kind === "profile" ? filterGroup("口径", "metric", PUBLIC_METRICS, filters.metric, filters, route) : ""}
+    ${filterGroup("工具", "tool", tools, filters.tool, filters, route, toolLabel)}
+    ${filterGroup("模型", "model", models, filters.model, filters, route, modelLabel)}
+  </nav>`;
 }
 
 function searchIdentity(value) {
@@ -182,13 +199,15 @@ export function capabilityDirectory({ capabilityState, leaderboard, filters, rou
     })),
   ];
   const toolCards = tools.map((tool) => {
-    const active = currentTools.has(tool.label);
-    return `<a class="community-capability-tool ${active ? "has-data" : "no-data"} ${tool.derived ? "is-derived" : ""}" href="${filterHref(filters, route, "tool", tool.label)}" ${filters.tool === tool.label ? 'aria-current="true"' : ""}><span>${escapeHTML(tool.displayName)}</span><small>${active ? "本期有数据" : "本期暂无数据"}</small><em>${escapeHTML(tool.note)}</em></a>`;
+    const active = currentTools.has(tool.label) || (filters.tool === tool.label && leaderboard.totalEntries > 0);
+    const missing = currentTools.size >= PUBLIC_DISTRIBUTION_LIMIT ? "本期状态未确认" : "本期暂无数据";
+    return `<a class="community-capability-tool ${active ? "has-data" : "no-data"} ${tool.derived ? "is-derived" : ""}" href="${filterHref(filters, route, "tool", tool.label)}" ${filters.tool === tool.label ? 'aria-current="true"' : ""}><span>${escapeHTML(tool.displayName)}</span><small>${active ? "本期有数据" : missing}</small><em>${escapeHTML(tool.note)}</em></a>`;
   }).join("");
   const models = data?.models || [];
   const modelItems = models.map((model, index) => {
-    const active = currentModelKeys.has(data.modelKeys[index]);
-    return `<a class="community-capability-model ${active ? "has-data" : "no-data"}" data-capability-model data-search-value="${escapeHTML(searchIdentity(model))}" href="${filterHref(filters, route, "model", model)}" ${filters.model === model ? 'aria-current="true"' : ""}><span>${escapeHTML(model)}</span><small>${active ? "本期有数据" : "本期 0"}</small></a>`;
+    const active = currentModelKeys.has(data.modelKeys[index]) || (filters.model === model && leaderboard.totalEntries > 0);
+    const missing = currentModelKeys.size >= PUBLIC_DISTRIBUTION_LIMIT ? "本期状态未确认" : "本期 0";
+    return `<a class="community-capability-model ${active ? "has-data" : "no-data"}" data-capability-model data-search-value="${escapeHTML(searchIdentity(model))}" href="${filterHref(filters, route, "model", model)}" ${filters.model === model ? 'aria-current="true"' : ""}><span>${escapeHTML(model)}</span><small>${active ? "本期有数据" : missing}</small></a>`;
   }).join("");
   const toolsCount = data ? String(data.toolsTotal) : "—";
   const modelsCount = data ? String(data.modelsTotal) : "—";
@@ -207,7 +226,7 @@ export function capabilityDirectory({ capabilityState, leaderboard, filters, rou
   const modelSearch = data?.models.length
     ? '<label class="community-capability-search"><span>搜索模型</span><input type="search" inputmode="search" autocomplete="off" placeholder="输入模型名" data-community-model-search /></label>'
     : "";
-  return `<details class="community-capabilities" data-community-capabilities><summary class="community-capabilities-summary"><span class="community-capabilities-copy"><span class="panel-kicker">CAPABILITY LEDGER / BETA.11</span><strong id="community-capabilities-title" role="heading" aria-level="2">主流工具接入，模型自动识别</strong><small>支持 ${SUPPORTED_TOOL_CATALOG.length} 个主流工具 · 历史识别 ${modelsCount} 个模型 · 本期 ${leaderboard.availableModels.length} 个</small></span><span class="community-capability-disclosure-label"><span class="when-closed">查看完整目录</span><span class="when-open">收起目录</span><i aria-hidden="true"></i></span></summary><div class="community-capabilities-content" aria-labelledby="community-capabilities-title"><p class="community-capabilities-note">工具是产品支持目录；模型来自当前公开账本中仍实际留存的历史快照，不是固定白名单。当前公开账本历史出现 ${toolsCount} 个工具标签。</p><div class="community-capability-section"><div class="community-capability-section-head"><div><strong>主要支持工具标签</strong><small>Cursor 需手动导入；Copilot 部分场景需开启 OTel</small></div>${toolsCompleteness}</div><div class="community-capability-tools">${toolCards}</div></div><div class="community-capability-section"><div class="community-capability-section-head"><div><strong>当前公开账本历史识别模型</strong>${modelsCompleteness}</div>${modelSearch}</div>${modelStatus}</div></div></details>`;
+  return `<details class="community-capabilities" data-community-capabilities><summary class="community-capabilities-summary"><span class="community-capabilities-copy"><strong id="community-capabilities-title" role="heading" aria-level="2">主流工具接入，模型自动识别</strong><small>${SUPPORTED_TOOL_CATALOG.length} 个工具标签 · ${modelsCount} 个历史模型</small></span><span class="community-capability-disclosure-label"><span class="when-closed">查看完整目录</span><span class="when-open">收起目录</span><i aria-hidden="true"></i></span></summary><div class="community-capabilities-content" aria-labelledby="community-capabilities-title"><p class="community-capabilities-note">T3 Code、Paseo 和 Orca 的用量按底层工具计入 <a href="${filterHref({ ...filters, model: "" }, route, "tool", "Codex")}">Codex</a> 或 <a href="${filterHref({ ...filters, model: "" }, route, "tool", "Claude Code")}">Claude Code</a>，同一条记录只计一次。Claude 桌面端仅计有本地用量记录的代理会话，普通聊天暂不计入。历史公开记录中共出现 ${toolsCount} 个工具标签。</p><div class="community-capability-section"><div class="community-capability-section-head"><div><strong>主要支持工具标签</strong><small>新来源需在客户端开启实验统计。Cursor 需导入 CSV，Copilot 部分版本需开启 OTel。</small></div>${toolsCompleteness}</div><div class="community-capability-tools">${toolCards}</div></div><div class="community-capability-section"><div class="community-capability-section-head"><div><strong>当前公开账本历史识别模型</strong>${modelsCompleteness}</div>${modelSearch}</div>${modelStatus}</div></div></details>`;
 }
 
 function totalsCells(person) {
@@ -215,7 +234,7 @@ function totalsCells(person) {
 }
 
 function privacyNotice() {
-  return `<aside class="community-privacy" aria-label="公开范围说明"><strong>金额与公开范围</strong><p>金额是 API 等价估算，不是订阅费或实付账单。覆盖率表示有公开价格的 Token 占比，不代表估算准确度；未定价不等于 0 元。费用榜按当前公开计价口径排列，不混合不同币种。</p><p>这里只展示管理员已开启榜单的昵称、排名、四类 Token、公开标准价估算、工具/模型与日趋势。不展示邮箱、内部 ID、设备、小时、会话或消息；Token 不代表绩效。</p></aside>`;
+  return `<aside class="community-privacy" aria-label="公开范围说明"><strong>金额与公开范围</strong><p>金额按公开 API 标准价估算，实际账单和订阅费可能不同。覆盖率表示有公开价的 Token 占比。缺价保留为未定价，不合并不同币种。</p><p>这里只展示管理员已开启榜单的昵称、排名、四类 Token、公开标准价估算、工具/模型与日趋势。不展示邮箱、内部 ID、设备、小时、会话或消息。Token 不代表绩效。</p></aside>`;
 }
 
 function timezoneNotice(value) {
@@ -229,27 +248,63 @@ function ownRankingShareButton({ viewerPublicId, enabled }) {
 }
 
 function primaryModelSummary(person) {
-  const toolCount = person.toolCount > 1 ? ` · 共 ${person.toolCount} 个工具` : "";
-  const modelCount = person.modelCount > 1 ? ` · 共 ${person.modelCount} 个模型` : "";
-  const hasTool = person.primaryTool && person.primaryToolTokens !== null;
-  const hasModel = person.primaryModel && person.primaryModelTokens !== null;
-  const toolName = hasTool ? escapeHTML(person.primaryTool) : "暂无可靠工具字段";
-  const toolValue = hasTool
-    ? `工具 Token ${escapeHTML(formatTokens(person.primaryToolTokens))}${escapeHTML(toolCount)}`
-    : "不推测、不补造";
-  const modelValue = hasModel
-    ? `${escapeHTML(person.primaryModel)} · ${escapeHTML(formatTokens(person.primaryModelTokens))}${escapeHTML(modelCount)}`
-    : "暂无可靠模型字段";
-  return `<div class="community-model-summary"><span>主力工具</span><strong title="${toolName}">${toolName}</strong><small ${hasTool ? `title="${escapeHTML(formatTokens(person.primaryToolTokens, false))}"` : ""}>${toolValue}</small><span class="community-secondary-label">主力模型</span><em ${hasModel ? `title="${escapeHTML(formatTokens(person.primaryModelTokens, false))}"` : ""}>${modelValue}</em></div>`;
+  const summary = (label, name, tokens, count, unit) => {
+    const known = name && tokens !== null;
+    return `<div><span>${label}</span><strong title="${escapeHTML(name)}">${known ? escapeHTML(name) : "暂无数据"}</strong>
+      <small title="${known ? escapeHTML(formatTokens(tokens, false)) : ""}">${known ? escapeHTML(formatTokens(tokens)) : "—"}${count > 1 ? ` · 共 ${count} 个${unit}` : ""}</small></div>`;
+  };
+  return `<div class="community-model-summary">
+    ${summary("主力工具", person.primaryTool, person.primaryToolTokens, person.toolCount, "工具")}
+    ${summary("主力模型", person.primaryModel, person.primaryModelTokens, person.modelCount, "模型")}
+  </div>`;
 }
 
-function leaderboardRows(data) {
-  const medals = ["", "金", "银", "铜"];
-  return data.participants.map((person) => `<article class="community-rank-row${data.metric === "cost" ? " is-cost" : ""}"><span class="community-rank ${person.rank && person.rank <= 3 ? "is-top" : ""}">${person.rank && person.rank <= 3 ? `<i aria-hidden="true">${medals[person.rank]}</i>` : ""}<b>${person.rank ? String(person.rank).padStart(2, "0") : "—"}</b></span><a class="community-person" href="${localHref({ kind: "profile", publicId: person.publicId, filters: data })}"><span><strong title="${escapeHTML(person.displayName)}">${escapeHTML(person.displayName)}</strong><small>查看全部工具、模型与趋势</small></span></a>${primaryModelSummary(person)}${totalsCells(person)}<div class="community-primary"><span>${escapeHTML(metricLabel(data.metric))}</span><strong title="${escapeHTML(metricDisplay(person, data.metric, false))}">${escapeHTML(metricDisplay(person, data.metric))}</strong><small>${escapeHTML(formatPublicCost(person.cost))}</small></div></article>`).join("");
+function tokenComposition(person) {
+  let left = 0;
+  const parts = [person.inputTokens, person.outputTokens, person.cacheReadTokens, person.cacheWriteTokens];
+  const segments = parts.map(tokens => {
+    const start = left;
+    left += tokenRatio(tokens, person.totalTokens) * 1000;
+    return `<rect x="${start}" width="${left - start}" height="6" />`;
+  }).join("");
+  return `<div class="rank-composition"><svg viewBox="0 0 1000 6" preserveAspectRatio="none" aria-hidden="true">${segments}</svg>${totalsCells(person)}</div>`;
+}
+
+function rowPrice(cost, prominent) {
+  const label = !cost.amounts.length ? "未定价" : cost.mixedCurrency ? "分币种" :
+    cost.partiallyUnpriced ? "部分计价" : "已计价";
+  const coverage = cost.coveragePercent == null ? "" : ` · 覆盖 ${cost.coveragePercent}%`;
+  const amount = cost.amounts.map(item => formatMicrounitAmount(item.microunits, item.currency)).join(" / ");
+  const value = !amount ? "未定价" : prominent ? amount : `${amount} · ${label}${coverage}`;
+  return `<div class="rank-price${cost.unpriced ? " incomplete" : ""}" title="${escapeHTML(formatPublicCost(cost))}">
+    ${prominent ? `<strong>${escapeHTML(value)}</strong><small>${amount ? label + coverage : "缺少公开单价"}</small>` : escapeHTML(value)}
+  </div>`;
+}
+
+function leaderboardRows(data, viewerPublicId) {
+  const byCost = data.metric === "cost";
+  return data.participants.map(person => {
+    const own = viewerPublicId === person.publicId;
+    const link = localHref({ kind: "profile", publicId: person.publicId, filters: data });
+    const value = byCost ? "" : metricDisplay(person, data.metric);
+    return `<article class="community-rank-row${byCost ? " is-cost" : ""}${own ? " is-own" : ""}" data-name="${escapeHTML(searchIdentity(person.displayName))}">
+      <span class="community-rank" data-place="${person.rank ?? ""}"><b>${person.rank ? String(person.rank).padStart(2, "0") : "—"}</b></span>
+      <a class="community-person" href="${link}"><span><strong title="${escapeHTML(person.displayName)}">${escapeHTML(person.displayName)}</strong><small>${own ? "我的详情" : "查看详情"} ↗</small></span></a>
+      ${primaryModelSummary(person)}${tokenComposition(person)}
+      <div class="community-primary">${byCost
+        ? `${rowPrice(person.cost, true)}<small>${escapeHTML(formatTokens(person.totalTokens))} Token</small>`
+        : `<strong title="${escapeHTML(metricDisplay(person, data.metric, false))}">${escapeHTML(value)}</strong>${rowPrice(person.cost, false)}`}
+      </div>
+    </article>`;
+  }).join("");
 }
 
 function leaderboardEmptyState(data, filters, capabilityState) {
   const supported = SUPPORTED_TOOL_CATALOG.find(({ label }) => label === filters.tool);
+  if (filters.tool && filters.model) {
+    const reset = localHref({ filters: { ...filters, tool: "", model: "" } });
+    return `<div class="community-empty"><h2>当前工具和模型没有匹配记录</h2><p>保留日期和统计口径，换个工具或模型试试。</p><a class="secondary-button small" href="${reset}">清除工具和模型</a></div>`;
+  }
   if (supported) {
     return `<div class="community-empty"><span>0</span><h2>${escapeHTML(supported.displayName)} 本期暂无公开数据</h2><p>TokenFleet 已支持这个工具，但当前日期范围还没有社群成员产生可统计数据。${supported.note ? ` ${escapeHTML(supported.note)}。` : ""}</p><div><a class="secondary-button small" href="${filterHref({ ...filters, period: "all" }, { kind: "leaderboard" }, "period", "all")}">查看全部时间</a><a class="secondary-button small" href="${filterHref(filters, { kind: "leaderboard" }, "tool", "")}">返回不限工具</a></div></div>`;
   }
@@ -259,12 +314,46 @@ function leaderboardEmptyState(data, filters, capabilityState) {
   return `<div class="community-empty"><span>∅</span><h2>这个筛选下还没有参与者</h2><p>换一个日期、工具或模型再看看。</p></div>`;
 }
 
+function rankTitle(metric) {
+  return metric === "cost" ? "API 估算费用榜" : "Token 消耗排行榜";
+}
+
 function renderLeaderboard({ data, filters, canonicalUrl, capabilityState, viewerPublicId = "" }) {
   const ownShare = ownRankingShareButton({ viewerPublicId, enabled: Boolean(canonicalUrl) });
-  const shareSummary = ownShare
-    ? `<div class="community-summary-share"><span>我的排名</span>${ownShare}</div>`
-    : "";
-  return `<main id="main-content" class="community-shell">${publicHeader({ title: "让自己 AI Native 化，Learn in Public.", description: "只记录 AI 用量，不查看任何对话内容。和一群人一起，看见进步的速度。" })}${capabilityDirectory({ capabilityState, leaderboard: data, filters, route: { kind: "leaderboard" } })}${filterForm(filters, { kind: "leaderboard" }, { tools: data.availableTools, models: data.availableModels })}<section class="community-summary"><div><span>参与人数</span><strong>${data.totalEntries}</strong></div><div><span>日期</span><strong>${escapeHTML(periodLabel(data.period))}</strong></div><div><span>当前口径</span><strong>${escapeHTML(metricLabel(data.metric))}</strong></div>${shareSummary}</section><p class="community-share-hint" role="note">公开榜可自由浏览；个人排名海报仅会在已接入成员从 TokenFleet App 打开时出现。</p>${timezoneNotice(data)}<section class="community-board" aria-labelledby="leaderboard-title"><div class="community-board-head"><div><span class="panel-kicker">TOKEN USAGE / COMMUNITY</span><h2 id="leaderboard-title">Token 消耗排行榜</h2></div>${data.generatedAt ? `<small>更新于 ${escapeHTML(data.generatedAt)}</small>` : ""}</div>${data.participants.length ? leaderboardRows(data) : leaderboardEmptyState(data, filters, capabilityState)}</section>${privacyNotice()}<footer class="community-footer">TokenFleet · 看见 AI 使用进步</footer><div class="community-toast" aria-live="polite"></div></main>`;
+  const byCost = data.metric === "cost";
+  const shown = data.participants.length;
+  const range = data.startDate && data.endDate
+    ? (data.startDate === data.endDate ? data.endDate : `${data.startDate} 至 ${data.endDate}`)
+    : periodLabel(data.period);
+  const mark = data.generatedAt && Number.isFinite(Date.parse(data.generatedAt))
+    ? new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(data.generatedAt)) : "";
+  return `<main id="main-content" class="community-shell rank-view">
+    <header class="community-header">
+      <a class="community-brand" href="#/rank" aria-label="TokenFleet 社群榜首页"><span>TF</span><strong>TokenFleet</strong></a>
+      <nav aria-label="公开页面导航">${ownShare}<a class="community-install-link" href="/install">安装与参与</a></nav>
+    </header>
+    <section class="community-hero">
+      <div><h1>${rankTitle(data.metric)}</h1><p>${escapeHTML(range)}<span>${data.totalEntries} 人参与</span>${mark ? `<span>${escapeHTML(mark)} 更新</span>` : ""}</p></div>
+      ${filterGroup("口径", "metric", PUBLIC_METRICS, filters.metric, filters, { kind: "leaderboard" })}
+    </section>
+    ${filterForm(filters, { kind: "leaderboard" }, { tools: data.availableTools, models: data.availableModels })}
+    <div class="rank-options">${priceLookup(filters.model, escapeHTML)}
+      ${capabilityDirectory({ capabilityState, leaderboard: data, filters, route: { kind: "leaderboard" } })}
+    </div>
+    ${byCost ? `<p class="rank-price-note">费用按公开 API 单价估算。部分计价只加总有公开价的用量。覆盖率是这部分 Token 占总量的比例。</p>` : ""}
+    <section class="community-board" aria-labelledby="leaderboard-title">
+      <div class="community-board-head">
+        <h2 id="leaderboard-title">${shown < data.totalEntries ? `显示前 ${shown} 人` : "社群排名"}</h2>
+        ${shown ? `<div class="rank-search"><input type="search" aria-label="在当前名单中查找昵称" placeholder="搜索当前名单" autocomplete="off" data-person-search></div>` : ""}
+      </div>
+      ${shown ? `<div class="rank-columns" aria-hidden="true"><span>排名</span><span>成员</span><span>工具与模型</span><span>Token 构成</span><span>${byCost ? "估算费用" : `${metricLabel(data.metric)} Token`}</span></div>
+        ${leaderboardRows(data, viewerPublicId)}<p hidden class="rank-no-match" role="status">当前名单中没有匹配的昵称，试试更短的关键词。</p>`
+        : leaderboardEmptyState(data, filters, capabilityState)}
+    </section>
+    <p class="community-share-hint" role="note">从 TokenFleet App 打开可分享个人排名。海报使用所选日期的全工具、全模型含缓存榜。</p>
+    ${timezoneNotice(data)}${privacyNotice()}
+    <div class="community-toast" aria-live="polite"></div>
+  </main>`;
 }
 
 function breakdownValue(item, metric) {
@@ -294,7 +383,7 @@ export function breakdownList(items, metric, parentCost = {}, total = items.leng
     const value = toTokenBigInt(breakdownValue(item, metric));
     return value > current ? value : current;
   }, 1n);
-  const notice = comparison.comparable ? "" : `<p class="community-cost-comparison-note" role="note">${comparison.mixedCurrency ? "含多种币种，未做汇率换算；金额不可直接比较，未绘制比例条。" : "存在未定价分项；金额不可完整比较，未绘制比例条。"}</p>`;
+  const notice = comparison.comparable ? "" : `<p class="community-cost-comparison-note" role="note">${comparison.mixedCurrency ? "含多种币种，未做汇率换算；金额不可直接比较，未绘制比例条。" : "存在未定价分项，金额不可完整比较，未绘制比例条。"}</p>`;
   const completeness = total > items.length
     ? `<p class="community-distribution-note" role="note">当前展示前 ${items.length} 项／共 ${total} 项</p>`
     : `<p class="community-distribution-note">共 ${items.length} 项</p>`;
@@ -302,11 +391,11 @@ export function breakdownList(items, metric, parentCost = {}, total = items.leng
     const rawValue = breakdownValue(item, metric);
     const width = rawValue === null ? 0 : Math.max(1, tokenRatio(rawValue, maximum) * 100);
     const value = metric === "cost" ? formatPublicCost(item.cost) : formatTokens(rawValue);
+    const reason = !item.cost?.amounts?.length ? "未定价" :
+      item.cost.mixedCurrency ? "分币种" : item.cost.partiallyUnpriced ? "部分计价" : "不可比";
     const bar = comparison.comparable
       ? `<i aria-hidden="true"><b style="width:${width.toFixed(2)}%"></b></i>`
-      : rawValue === null
-        ? '<i class="is-unpriced" aria-label="未定价"><span>未定价</span></i>'
-        : '<i class="is-not-comparable" aria-label="金额不可比"><span>不可比</span></i>';
+      : `<i class="${reason === "未定价" ? "is-unpriced" : "is-not-comparable"}" aria-label="${reason}"><span>${reason}</span></i>`;
     return `<div><span>${String(index + 1).padStart(2, "0")}</span><strong title="${escapeHTML(item.name)}">${escapeHTML(item.name)}</strong>${item.tool ? `<small>${escapeHTML(item.tool)}</small>` : ""}${bar}<em>${escapeHTML(value)}</em></div>`;
   }).join("")}</div>`;
 }
@@ -315,6 +404,11 @@ function trendValue(item, metric) {
   if (item.metricValue !== null) return item.metricValue;
   if (metric === "cost") return item.cost?.unpriced ? null : item.cost?.amounts?.[0]?.microunits ?? null;
   return metric === "norm" ? item.normTokens : item.totalTokens;
+}
+
+function trendLabel(item, metric) {
+  const value = metric === "cost" ? formatPublicCost(item.cost) : `${formatTokens(trendValue(item, metric), false)} Token`;
+  return `${item.date}　${value}`;
 }
 
 export function publicTrend(items, metric, parentCost = {}) {
@@ -337,12 +431,29 @@ export function publicTrend(items, metric, parentCost = {}) {
     const parsed = toTokenBigInt(value);
     return parsed > current ? parsed : current;
   }, 1n);
+  const firstDay = Date.parse(items[0].date);
+  const span = Date.parse(items.at(-1).date) - firstDay;
   const points = pointsWithValues.map(({ item, value }, index) => {
-    const x = inset + (index / Math.max(pointsWithValues.length - 1, 1)) * (width - inset * 2);
+    const fraction = span > 0 ? (Date.parse(item.date) - firstDay) / span : 0.5;
+    const x = inset + fraction * (width - inset * 2);
     const y = height - inset - tokenRatio(value, maximum) * (height - inset * 2);
     return { x, y, item, value };
   });
   const line = points.map(({ x, y }) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  if (points.length > 30) {
+    // Dense series use one keyboard-accessible control instead of hundreds
+    // of overlapping hover targets. Dates with no records are never zeroed.
+    const last = points.at(-1);
+    const latest = trendLabel(last.item, metric);
+    return `<div class="community-trend rank-series">
+      <output>${escapeHTML(latest)}</output>
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${items.length} 个有记录日期的${metricLabel(metric)}趋势">
+        <polyline points="${line}"/><circle cx="${last.x}" cy="${last.y}" r="5" />
+      </svg>
+      <input type="range" min="0" max="${items.length - 1}" value="${items.length - 1}" aria-label="按有记录的日期查看用量" aria-valuetext="${escapeHTML(latest)}" data-trend-index>
+      <div><span>${escapeHTML(items[0].date)}</span><span>按有记录的日期浏览</span><span>${escapeHTML(last.item.date)}</span></div>
+    </div>`;
+  }
   const observations = points.map(({ x, y, item, value }) => {
     const displayValue = value === null ? "未定价" : metric === "cost" ? formatPublicCost(item.cost) : formatTokens(value, false);
     const tooltipX = Math.max(4, Math.min(width - 150, x - 75));
@@ -356,7 +467,7 @@ function renderProfile({ person, leaderboard, filters, canonicalUrl, capabilityS
   const ownShare = viewerPublicId === person.publicId
     ? ownRankingShareButton({ viewerPublicId, enabled: Boolean(canonicalUrl) })
     : "";
-  return `<main id="main-content" class="community-shell"><header class="community-header"><a class="community-brand" href="#/rank"><span>TF</span><strong>TokenFleet</strong><small>COMMUNITY LEDGER</small></a><nav aria-label="公开页面导航"><a href="${localHref({ filters })}">返回社群榜</a><a class="community-install-link" href="/install">安装与参与</a></nav></header><a class="community-back" href="${localHref({ filters })}">← 返回社群榜</a><section class="community-profile-hero"><span class="community-profile-rank">${person.rank ? `#${person.rank}` : "未上榜"}</span><div><span class="panel-kicker">PUBLIC MEMBER</span><h1 title="${escapeHTML(person.displayName)}">${escapeHTML(person.displayName)}</h1><p>${escapeHTML(periodLabel(filters.period))} · ${escapeHTML(metricLabel(filters.metric))}</p></div><div><strong>${escapeHTML(metricDisplay(person, filters.metric))}</strong><span>${escapeHTML(metricLabel(filters.metric))}</span></div>${ownShare}</section>${capabilityDirectory({ capabilityState, leaderboard, filters, route: { kind: "profile", publicId: person.publicId } })}${filterForm(filters, { kind: "profile", publicId: person.publicId }, { tools: leaderboard.availableTools, models: leaderboard.availableModels })}${timezoneNotice(person)}<section class="community-total-panel"><div class="community-total-title"><span class="panel-kicker">TOKEN COMPOSITION</span><h2>四类 Token 构成</h2></div>${totalsCells(person)}<dl class="community-extra-totals"><div><dt>不含缓存</dt><dd title="${escapeHTML(formatTokens(person.normTokens, false))}">${escapeHTML(formatTokens(person.normTokens))}</dd></div><div><dt>含缓存合计</dt><dd title="${escapeHTML(formatTokens(person.totalTokens, false))}">${escapeHTML(formatTokens(person.totalTokens))}</dd></div><div><dt>API 等价估算</dt><dd>${escapeHTML(formatPublicCost(person.cost))}</dd></div></dl></section><section class="community-detail-grid"><article><div class="community-board-head"><div><span class="panel-kicker">BY TOOL</span><h2>工具分布</h2></div></div>${breakdownList(person.tools, filters.metric, person.cost, person.toolDistributionTotal)}</article><article><div class="community-board-head"><div><span class="panel-kicker">BY MODEL</span><h2>模型分布</h2></div></div>${breakdownList(person.models, filters.metric, person.cost, person.modelDistributionTotal)}</article><article class="wide"><div class="community-board-head"><div><span class="panel-kicker">DAILY TREND</span><h2>日趋势</h2></div></div>${publicTrend(person.dailyTrend, filters.metric, person.cost)}</article></section>${person.rank && person.rank > 100 ? '<p class="community-rank-note">该参赛者当前在榜单接口 Top 100 之外；分享图会单独附上其公开位置。</p>' : ""}${privacyNotice()}<footer class="community-footer">TokenFleet · 只记数量，不看内容</footer><div class="community-toast" aria-live="polite"></div></main>`;
+  return `<main id="main-content" class="community-shell rank-view rank-profile"><header class="community-header"><a class="community-brand" href="#/rank"><span>TF</span><strong>TokenFleet</strong></a><nav aria-label="公开页面导航"><a href="${localHref({ filters })}">返回社群榜</a><a class="community-install-link" href="/install">安装与参与</a></nav></header><section class="community-profile-hero"><span class="community-profile-rank">${person.rank ? `#${person.rank}` : "未上榜"}</span><div><h1 title="${escapeHTML(person.displayName)}">${escapeHTML(person.displayName)}</h1><p>${escapeHTML(periodLabel(filters.period))} · ${escapeHTML(metricLabel(filters.metric))}</p></div><div><strong>${escapeHTML(metricDisplay(person, filters.metric))}</strong><span>${escapeHTML(metricLabel(filters.metric))}</span></div>${ownShare}</section>${filterForm(filters, { kind: "profile", publicId: person.publicId }, { tools: leaderboard.availableTools, models: leaderboard.availableModels })}<div class="rank-options">${priceLookup(filters.model, escapeHTML)}${capabilityDirectory({ capabilityState, leaderboard, filters, route: { kind: "profile", publicId: person.publicId } })}</div>${timezoneNotice(person)}<section class="community-total-panel"><div class="community-total-title"><span class="panel-kicker">TOKEN COMPOSITION</span><h2>四类 Token 构成</h2></div>${totalsCells(person)}<dl class="community-extra-totals"><div><dt>不含缓存</dt><dd title="${escapeHTML(formatTokens(person.normTokens, false))}">${escapeHTML(formatTokens(person.normTokens))}</dd></div><div><dt>含缓存合计</dt><dd title="${escapeHTML(formatTokens(person.totalTokens, false))}">${escapeHTML(formatTokens(person.totalTokens))}</dd></div><div><dt>API 等价估算</dt><dd>${escapeHTML(formatPublicCost(person.cost))}</dd></div></dl></section><section class="community-detail-grid"><article><div class="community-board-head"><div><span class="panel-kicker">BY TOOL</span><h2>工具分布</h2></div></div>${breakdownList(person.tools, filters.metric, person.cost, person.toolDistributionTotal)}</article><article><div class="community-board-head"><div><span class="panel-kicker">BY MODEL</span><h2>模型分布</h2></div></div>${breakdownList(person.models, filters.metric, person.cost, person.modelDistributionTotal)}</article><article class="wide"><div class="community-board-head"><div><span class="panel-kicker">DAILY TREND</span><h2>日趋势</h2><small>${person.dailyTrend.length} 个有记录的日期${filters.period === "all" && person.dailyTrend.length === 100 ? "，仅显示最近 100 个" : ""}</small></div></div>${publicTrend(person.dailyTrend, filters.metric, person.cost)}</article></section>${person.rank && person.rank > 100 ? '<p class="community-rank-note">该参赛者当前在榜单接口 Top 100 之外；分享图会单独附上其公开位置。</p>' : ""}${privacyNotice()}<footer class="community-footer">TokenFleet · 只记数量，不看内容</footer><div class="community-toast" aria-live="polite"></div></main>`;
 }
 
 function renderInstall() {
@@ -535,12 +646,23 @@ export function mountCommunityApp({
     applyCommunityDemoBanner(root, demoMode, documentRef);
   };
 
-  const settleCapabilities = (promise) => {
-    promise.then(
-      () => { if (active()) renderCurrentCommunity(); },
-      () => { if (active()) renderCurrentCommunity(); },
-    );
+  // A slow directory response must not replace the board or reset search,
+  // a price lookup, the user's keyboard focus or a pending poster.
+  const updateDirectory = () => {
+    if (!active() || !leaderboard) return;
+    const current = root.querySelector("[data-community-capabilities]");
+    if (!current) return;
+    const content = documentRef.createElement("template");
+    content.innerHTML = capabilityDirectory({
+      capabilityState: capabilityStateView(capabilityKey), leaderboard, filters, route,
+    });
+    const next = content.content.firstElementChild;
+    next.open = current.open;
+    const restoreFocus = current.contains(documentRef.activeElement);
+    current.replaceWith(next);
+    if (restoreFocus) next.querySelector("summary").focus({ preventScroll: true });
   };
+  const settleCapabilities = promise => promise.then(updateDirectory, updateDirectory);
 
   const load = async () => {
     if (!active()) return;
@@ -742,7 +864,7 @@ export function mountCommunityApp({
     if (action === "retry") void load();
     if (action === "retry-capabilities") {
       const retry = startCapabilities(true);
-      renderCurrentCommunity();
+      updateDirectory();
       settleCapabilities(retry);
       return;
     }
@@ -799,6 +921,74 @@ export function mountCommunityApp({
         target.removeAttribute("aria-busy");
       }
     }
+  }, { signal: controller.signal });
+
+  let prices = null;
+  let loadingPrices = false;
+  const renderPrices = async () => {
+    const content = root.querySelector("[data-rate-content]");
+    if (!content || loadingPrices) return;
+    if (!prices) {
+      loadingPrices = true;
+      content.textContent = "正在读取公开单价…";
+      try {
+        prices = publicRateRows(await api.prices());
+      } catch {
+        if (active()) content.innerHTML = '<p>暂时读不到公开单价。<button type="button" data-retry-prices>重试</button></p>';
+        return;
+      } finally {
+        loadingPrices = false;
+      }
+    }
+    if (!active() || !content.isConnected) return;
+    content.innerHTML = renderRateTable(prices, root.querySelector("[data-rate-search]").value, escapeHTML);
+  };
+
+  root.addEventListener("toggle", event => {
+    if (event.target.matches("[data-rate-panel]") && event.target.open) void renderPrices();
+  }, { capture: true, signal: controller.signal });
+
+  root.addEventListener("click", event => {
+    if (event.target.closest("[data-retry-prices]")) void renderPrices();
+    const expand = event.target.closest("[data-expand-options]");
+    if (!expand) return;
+    const show = expand.getAttribute("aria-expanded") !== "true";
+    const parent = expand.parentElement;
+    const search = parent.querySelector("[data-find-option]");
+    const links = parent.querySelectorAll("[data-option]");
+    expand.setAttribute("aria-expanded", String(show));
+    expand.textContent = show ? "收起" : `展开全部 ${links.length} 项`;
+    search.hidden = !show;
+    search.value = "";
+    parent.querySelector("small").hidden = true;
+    links.forEach((link, index) => { link.hidden = !show && index >= 5; });
+    if (show) search.focus();
+  }, { signal: controller.signal });
+
+  root.addEventListener("input", event => {
+    if (event.target.matches("[data-trend-index]")) {
+      const index = Number(event.target.value);
+      const series = event.target.closest(".rank-series");
+      const point = series.querySelector("polyline").points.getItem(index);
+      const marker = series.querySelector("circle");
+      marker.setAttribute("cx", point.x);
+      marker.setAttribute("cy", point.y);
+      const label = trendLabel(focus.dailyTrend[index], filters.metric);
+      event.target.setAttribute("aria-valuetext", label);
+      series.querySelector("output").textContent = label;
+      return;
+    }
+    if (event.target.matches("[data-rate-search]")) { void renderPrices(); return; }
+    const people = event.target.matches("[data-person-search]");
+    if (!people && !event.target.matches("[data-find-option]")) return;
+    const parent = people ? root : event.target.parentElement;
+    const term = searchIdentity(event.target.value.trim());
+    let count = 0;
+    parent.querySelectorAll(people ? ".community-rank-row" : "[data-option]").forEach(item => {
+      item.hidden = !(people ? item.dataset.name : item.dataset.option).includes(term);
+      if (!item.hidden) count++;
+    });
+    parent.querySelector(people ? ".rank-no-match" : "small").hidden = count > 0;
   }, { signal: controller.signal });
 
   root.addEventListener("input", (event) => {

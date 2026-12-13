@@ -256,6 +256,7 @@ def period_bounds(
         "7d": 7,
         "30d": 30,
         "90d": 90,
+        "365d": 365,
     }[period]
     return today - timedelta(days=days - 1), today
 
@@ -1056,9 +1057,11 @@ def build_public_member_detail(
         dimension=DailyUsage.model,
         case_insensitive=True,
     )
+    # Rolling periods already bound the number of dates. Only all-time
+    # detail needs the separate cap on the most recent 100 active days.
     days = _distribution_aggregates(
         session,
-        _most_recent_daily_scope(target_query),
+        _most_recent_daily_scope(target_query) if period == "all" else target_query,
         dimension=DailyUsage.usage_date,
     )
 

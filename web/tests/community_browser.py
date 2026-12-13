@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from datetime import date, timedelta
 import json
 import os
 import re
@@ -157,11 +158,88 @@ def png_dimensions(path):
     return struct.unpack(">II", data[16:24])
 
 
+@contextmanager
+def browser_context(playwright):
+    profile = os.environ.get("PW_TEST_PROFILE")
+    executable = os.environ.get("PW_TEST_BROWSER_EXECUTABLE")
+    if profile or executable:
+        assert profile and executable
+        context = playwright.chromium.launch_persistent_context(
+            user_data_dir=profile, executable_path=executable, headless=True, accept_downloads=True,
+        )
+        try:
+            yield context
+        finally:
+            context.close()
+    else:
+        with playwright.chromium.launch() as browser:
+            with browser.new_context(accept_downloads=True) as context:
+                yield context
+
+
+def check_annual_board(page, base):
+    """Exercise the public response shape without a real member or server."""
+    tools = ["Codex", "Gemini CLI"]
+    models = [f"model-{n}" for n in range(18)] + ["gpt-6.3-astra", "gemini-4-carbon"]
+    day = date(2026, 1, 1)
+    daily = [
+        {"date": (day + timedelta(days=i)).isoformat(),
+         "totals": {"input_tokens": "10", "output_tokens": "0",
+                    "cache_read_tokens": "0", "cache_write_tokens": "0"}}
+        for i in range(365)
+    ]
+    person = {
+        "public_id": "synthetic-member", "nickname": "演示成员", "rank": 1,
+        "primary_tool": "Codex", "primary_tool_tokens": "3650", "tool_count": 1,
+        "primary_model": "gpt-6.3-astra", "primary_model_tokens": "3650", "model_count": 1,
+        "totals": {"input_tokens": "3650", "output_tokens": "0", "cache_read_tokens": "0",
+                   "cache_write_tokens": "0", "priced_tokens": "1825", "unpriced": True,
+                   "priced_costs_microunits": {"USD": "1200000"}},
+    }
+
+    def handle(route):
+        path = urlparse(route.request.url).path
+        if path.endswith("/capabilities"):
+            return route.fulfill(json={"tools": tools, "models": models})
+        assert "period=365d" in route.request.url
+        if path.endswith("/priced-leaderboard"):
+            return route.fulfill(json={
+                "period": "365d", "metric": "tokens", "available_tools": tools,
+                "available_models": models, "total_entries": 1, "entries": [person],
+                "start_date": "2026-01-01", "end_date": "2026-12-31",
+            })
+        assert path.endswith("/priced-members/synthetic-member")
+        route.fulfill(json={**person, "daily_trend": daily})
+
+    pattern = f"{base}/api/v1/public/**"
+    page.route(pattern, handle)
+    try:
+        page.set_viewport_size({"width": 390, "height": 900})
+        page.goto(f"{base}/rank?period=365d", wait_until="networkidle")
+        assert "2026-01-01 至 2026-12-31" in page.locator(".community-hero").inner_text()
+        assert "部分计价 · 覆盖 50%" in page.locator(".rank-price").inner_text()
+        page.locator(".rank-filter-model [data-expand-options]").click()
+        page.get_by_label("搜索本期模型").fill("ASTRA")
+        page.get_by_role("link", name="gpt-6.3-astra", exact=True).click()
+        page.locator('.rank-filter-model a[aria-current="true"]', has_text="astra").wait_for()
+        assert "model=gpt-6.3-astra" in page.url
+        page.locator(".community-person").first.click()
+        slider = page.locator("[data-trend-index]")
+        slider.wait_for()
+        assert slider.get_attribute("max") == "364"
+        assert "2026-12-31" in slider.get_attribute("aria-valuetext")
+        slider.press("Home")
+        assert "2026-01-01" in page.locator(".rank-series output").inner_text()
+        slider.press("ArrowRight")
+        assert "2026-01-02" in slider.get_attribute("aria-valuetext")
+        assert_no_horizontal_overflow(page)
+    finally:
+        page.unroute(pattern, handle)
+
+
 def main():
     CommunityStaticHandler.batch_claims = []
-    with browser_base() as base, sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(accept_downloads=True)
+    with browser_base() as base, sync_playwright() as playwright, browser_context(playwright) as context:
         page = context.new_page()
         errors = []
         console_messages = []
@@ -209,7 +287,7 @@ def main():
             assert page.get_by_role("link", name="CC Switch", exact=True).count() == 1
             assert page.get_by_role("link", name="kimi-k2", exact=True).count() == 1
             assert page.get_by_role(
-                "link", name="不限工具 · 本期有数据 3 种", exact=True
+                "link", name="不限工具 · 本期有数据 4 种", exact=True
             ).count() == 1
             assert page.get_by_role(
                 "link", name="不限模型 · 本期有数据 6 种", exact=True
@@ -217,8 +295,8 @@ def main():
             assert page.get_by_role(
                 "heading", name="主流工具接入，模型自动识别", exact=True
             ).count() == 1
-            assert page.locator(".community-capability-tool").count() == 21
-            assert page.locator(".community-capability-tool:not(.is-derived)").count() == 20
+            assert page.locator(".community-capability-tool").count() == 26
+            assert page.locator(".community-capability-tool:not(.is-derived)").count() == 25
             assert page.locator(".community-capability-model").count() == 6
             assert page.get_by_text("当前公开历史目录 6 个模型", exact=True).count() == 1
             capability_directory = page.locator("[data-community-capabilities]")
@@ -241,7 +319,9 @@ def main():
                 assert metrics["height"] < metrics["lineHeight"] * 1.5, metrics
             assert_no_horizontal_overflow(page)
             assert_accessible_controls(page)
+            assert page.get_by_role("link", name="安装与参与").is_visible()
             page.screenshot(path=str(ARTIFACT_DIR / f"tokenfleet-rank-{width}.png"), full_page=True)
+            page.screenshot(path=str(ARTIFACT_DIR / f"tokenfleet-first-{width}.png"))
 
             capability_directory.locator("summary").click()
             assert capability_directory.get_attribute("open") == ""
@@ -265,7 +345,37 @@ def main():
 
             page.keyboard.press("Tab")
             focused = page.evaluate("document.activeElement?.tagName")
-            assert focused in {"A", "BUTTON", "INPUT", "SELECT", "MAIN"}, focused
+            assert focused in {"A", "BUTTON", "INPUT", "SELECT", "MAIN", "SUMMARY"}, focused
+
+            page.locator("[data-person-search]").fill("蓝鲸")
+            assert page.locator(".community-rank-row:visible").count() == 1
+            page.locator("[data-person-search]").fill("no-such-visitor")
+            assert page.locator(".rank-no-match").is_visible()
+            page.locator("[data-person-search]").fill("")
+            page.get_by_role("link", name="近 365 天", exact=True).click()
+            page.locator('.rank-filter-period a[aria-current="true"]', has_text="365").wait_for()
+            page.get_by_role("link", name="估算费用", exact=True).click()
+            page.get_by_role("heading", name="API 估算费用榜", exact=True).wait_for()
+            assert "period=365d" in page.url and "metric=cost" in page.url
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(ARTIFACT_DIR / f"tokenfleet-annual-{width}.png"))
+            page.locator("[data-rate-panel] summary").click()
+            page.locator("[data-rate-search]").fill("hydrogen")
+            page.locator(".rate-scroll tbody tr").first.wait_for()
+            assert page.locator(".rate-scroll tbody tr").count() == 1
+            assert "0.075" in page.locator(".rate-scroll").inner_text()
+            assert "未确认" in page.locator(".rate-scroll").inner_text()
+            assert_no_horizontal_overflow(page)
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(ARTIFACT_DIR / f"tokenfleet-cost-{width}.png"))
+            page.locator("[data-rate-panel] summary").click()
+            page.locator(".community-person").first.click()
+            page.locator(".community-profile-hero").wait_for()
+            assert "period=365d" in page.url and "metric=cost" in page.url
+            assert_no_horizontal_overflow(page)
+            page.get_by_role("link", name="返回社群榜", exact=True).first.click()
+            page.locator(".community-board").wait_for()
+            assert "period=365d" in page.url
 
         for width in (390, 820, 1440):
             page.set_viewport_size({"width": width, "height": 900})
@@ -311,10 +421,15 @@ def main():
         share_hint = page.locator(".community-share-hint")
         share_hint.wait_for()
         assert page.locator('[data-community-action^="share"]').count() == 0
-        assert share_hint.inner_text() == "公开榜可自由浏览；个人排名海报仅会在已接入成员从 TokenFleet App 打开时出现。"
+        assert share_hint.inner_text() == "从 TokenFleet App 打开可分享个人排名。海报使用所选日期的全工具、全模型含缓存榜。"
 
         # A valid App bridge is fragment-only and unlocks exactly one member's
         # personal poster. The fragment is scrubbed before the page renders.
+        page.goto(f"{base}/?demo=1#/rank?share_grant={'x' * 48}", wait_until="networkidle")
+        page.get_by_text("本次分享凭证已失效", exact=False).wait_for()
+        assert "share_grant" not in page.url
+        assert page.locator('[data-community-action="share-own-rank"]').count() == 0
+
         page.goto(
             f"{base}/?demo=1#/rank?share_grant={DEMO_COMMUNITY_SHARE_GRANT}",
             wait_until="networkidle",
@@ -811,9 +926,8 @@ def main():
         finally:
             CommunityStaticHandler.pricing_delay_seconds = 0
 
+        check_annual_board(page, base)
         assert not errors, errors
-        context.close()
-        browser.close()
 
 
 if __name__ == "__main__":
