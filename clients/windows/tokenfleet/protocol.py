@@ -120,10 +120,13 @@ def signed_headers(
 _MODEL_PATH = re.compile(r"^(?:[\\/]|(?:~|[a-z]:|file:)[\\/])", re.I | re.ASCII)
 
 
+LOCAL_PATH_MODEL = "local-path-model"
+
+
 def redact_model_path(value: str) -> str:
     # Model IDs can be paths to local weights. Never expose even the basename.
     # A provider-qualified ID such as vendor/model is still a public label.
-    return "local-path-model" if _MODEL_PATH.match(value.lstrip()) else value
+    return LOCAL_PATH_MODEL if _MODEL_PATH.match(value.lstrip()) else value
 
 
 def validate_label(value: str) -> str:

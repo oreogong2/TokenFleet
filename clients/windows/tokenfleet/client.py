@@ -30,10 +30,12 @@ from .http_client import (
 )
 from .installation import InstallationConfigError, canonical_community_origin
 from .protocol import (
+    LOCAL_PATH_MODEL,
     ProtocolError,
     canonical_json,
     daily_payload,
     generated_at,
+    redact_model_path,
     signed_headers,
     validate_ingest_response,
 )
@@ -189,20 +191,29 @@ class TokenFleetClient:
         result = self.preview(history_days=history_days)
         generated = generated_at()
         floor = self.state_store.load().upload_not_before_date
-        buckets_to_upload = [bucket for bucket in result.buckets if floor is None or bucket["date"] >= floor]
+        # A previous client may have uploaded a path under a different key.
+        # Keep these totals local even when there are no old receipts.
+        buckets_to_upload = []
+        omitted_count = 0
+        for bucket in result.buckets:
+            if floor is not None and bucket["date"] < floor:
+                continue
+            if redact_model_path(bucket["model"]) == LOCAL_PATH_MODEL:
+                omitted_count += 1
+                continue
+            buckets_to_upload.append(bucket)
         if not buckets_to_upload:
             state = self.state_store.load()
             state.last_sync_at = generated
             state.last_bucket_count = 0
             state.last_uploaded_tokens = 0
-            state.last_omitted_bucket_count = 0
+            state.last_omitted_bucket_count = omitted_count
             self.state_store.save(state)
             return SyncSummary(0, 0, 0, 0, 0, 0, generated)
 
         totals = {"created": 0, "updated": 0, "unchanged": 0, "ledger_version": 0}
         acknowledged_count = 0
         acknowledged_tokens = 0
-        omitted_count = 0
         chunks = self._chunks(buckets_to_upload, generated=generated)
         for index, buckets in enumerate(chunks):
             if index and index % 11 == 0:

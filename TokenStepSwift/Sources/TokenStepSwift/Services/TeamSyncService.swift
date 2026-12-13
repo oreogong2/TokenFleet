@@ -557,23 +557,13 @@ actor TeamSyncService {
                 throw TeamSyncProtocolError.credentialsUnavailable
             }
             let bucketBuild = try TeamSyncProtocol.dailyBucketBuild(snapshot: snapshot)
-            // Re-uploading an acknowledged path under a new key would double
-            // count it. The original key must never leave this device again.
-            var legacyPaths = Set<String>()
-            if bucketBuild.buckets.contains(where: { $0.model == UsageModelPrivacy.redacted }) {
-                let separator = TeamSyncProtocolConfiguration.naturalKeySeparator
-                for (key, hash) in state.syncedBucketHashes where hash != TeamSyncProtocolConfiguration.deletedLedgerMarker {
-                    var parts = key.components(separatedBy: separator)
-                    guard parts.count == 5, UsageModelPrivacy.isPath(parts[3]) else { continue }
-                    parts[3] = UsageModelPrivacy.redacted
-                    legacyPaths.insert(parts.joined(separator: separator))
-                }
-            }
             state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
             var pending: [(bucket: TeamSyncDailyBucket, hash: String)] = []
             for bucket in bucketBuild.buckets {
                 if let earliest = state.uploadNotBeforeDate, bucket.date < earliest { continue }
-                if !legacyPaths.isEmpty, legacyPaths.contains(bucket.naturalKey) {
+                // Older releases may have uploaded a path under a different
+                // key. Missing receipts cannot rule that out after re-enrollment.
+                if bucket.model == UsageModelPrivacy.redacted || UsageModelPrivacy.isPath(bucket.model) {
                     state.lastOmittedIncompleteBucketCount += 1
                     continue
                 }

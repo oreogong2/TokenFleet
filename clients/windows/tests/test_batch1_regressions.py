@@ -72,6 +72,21 @@ class BatchOneRegressions(unittest.TestCase):
             self.assertNotEqual(first['X-Nonce'], second['X-Nonce'])
             self.assertIsNone(client.state_store.load().last_sync_error)
 
+    def test_local_path_usage_stays_local_even_without_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            transport = test_client.FixtureTransport('22222222-2222-4222-8222-222222222222')
+            buckets = [dict(test_client.ClientTests.bucket, model=model)
+                       for model in ('local-path-model', 'C:/private/weights')]
+            client = self.client(Path(temporary), transport, buckets)
+            self.assertEqual(client.sync().total_tokens, 0)
+            self.assertEqual(transport.uploads, [])
+            self.assertEqual(client.state_store.load().last_omitted_bucket_count, 2)
+            buckets.append(dict(test_client.ClientTests.bucket, model='vendor/model'))
+            self.assertEqual(client.sync().total_tokens, 100)
+            self.assertEqual(client.preview().total_tokens, 300)
+            self.assertEqual(client.state_store.load().last_omitted_bucket_count, 2)
+            self.assertEqual(json.loads(transport.uploads[0][1])['buckets'], [buckets[-1]])
+
     def test_rejected_bucket_is_not_counted_as_uploaded(self):
         class Transport(test_client.FixtureTransport):
             def post_bytes(self, *args, **kwargs):

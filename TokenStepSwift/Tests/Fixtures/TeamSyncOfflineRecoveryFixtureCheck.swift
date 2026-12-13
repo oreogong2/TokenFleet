@@ -232,6 +232,12 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         let requests = await http.requestCount
         try expect(requests == recoveredRequestCount && skipped.lastOmittedIncompleteBucketCount == 1
             && skipped.syncedBucketHashes == prior.syncedBucketHashes, "Re-uploaded a legacy path under a second key")
+        prior.syncedBucketHashes.removeAll()
+        try stateStore.save(prior)
+        let fresh = try await service.synchronize(snapshot: rebuilt, serverURL: prior.serverURL)
+        let freshRequests = await http.requestCount
+        try expect(freshRequests == recoveredRequestCount && fresh.lastOmittedIncompleteBucketCount == 1
+            && fresh.syncedBucketHashes.isEmpty, "Uploaded a path after losing local receipts")
         let snapshotAfterRecovery = try canonicalJSON(snapshot)
         try expect(
             snapshotAfterRecovery == snapshotBeforeSync,
