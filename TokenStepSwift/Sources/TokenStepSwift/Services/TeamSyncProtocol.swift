@@ -944,6 +944,10 @@ enum TeamSyncProtocol {
     ) throws -> URLRequest {
         let serverURL = try normalizedServerURL(rawServerURL)
         let endpoint = try endpointURL(serverURL: serverURL, path: TeamSyncProtocolConfiguration.dailyUsagePath)
+        // Also cover callers replaying an already-built pre-upgrade payload.
+        guard !payload.buckets.contains(where: {
+            UsageModelPrivacy.isPath($0.model.trimmingCharacters(in: .whitespacesAndNewlines))
+        }) else { throw TeamSyncProtocolError.invalidBucket }
         let body = try encodedJSON(payload)
         let headers = signedHeaders(
             deviceID: deviceID,
@@ -1268,6 +1272,7 @@ enum TeamSyncProtocol {
               (1...128).contains(bucket.model.unicodeScalars.count),
               bucket.tool == trimmedTool,
               bucket.model == trimmedModel,
+              !UsageModelPrivacy.isPath(trimmedModel),
               !bucket.date.contains(separator),
               !bucket.timezone.contains(separator),
               !bucket.tool.contains(separator),

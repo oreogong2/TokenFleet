@@ -220,6 +220,18 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(recoveredState.lastLedgerVersion == 7, "Recovery ledger was not persisted")
         try expect(recoveredState.syncedBucketHashes.count == 1, "Recovered bucket was not committed")
         try await checkLocalKeychainRecovery(stateStore)
+        try checkModelPrivacy()
+        var prior = recoveredState
+        var old = try unwrap(TeamSyncProtocol.dailyBuckets(snapshot: snapshot).first, "Missing bucket")
+        old.model = "/Users/example/private/weights"
+        prior.syncedBucketHashes[old.naturalKey] = "prior-receipt"
+        try stateStore.save(prior)
+        var rebuilt = snapshot
+        rebuilt.daily[0].atomicUsage?[0].model = UsageModelPrivacy.redacted
+        let skipped = try await service.synchronize(snapshot: rebuilt, serverURL: prior.serverURL, force: true)
+        let requests = await http.requestCount
+        try expect(requests == recoveredRequestCount && skipped.lastOmittedIncompleteBucketCount == 1
+            && skipped.syncedBucketHashes == prior.syncedBucketHashes, "Re-uploaded a legacy path under a second key")
         let snapshotAfterRecovery = try canonicalJSON(snapshot)
         try expect(
             snapshotAfterRecovery == snapshotBeforeSync,
@@ -347,6 +359,36 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(historical.days == 3, "spring daylight saving time lost an active day")
     }
     #endif
+
+    private static func checkModelPrivacy() throws {
+        let paths = ["/Users/example/private/a", "~/private/b", #"C:\private\c"#,
+                     "d:/private/d", #"\\private\share\e"#, "FiLe:///private/f"]
+        let root = AppPaths.appSupportRoot.appendingPathComponent("model-fixture")
+        let task = root.appendingPathComponent("Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks/one")
+        try FileManager.default.createDirectory(at: task, withIntermediateDirectories: true)
+        let messages = try (paths + ["vendor/model"]).enumerated().map { offset, model -> [String: Any] in
+            let payload = try JSONSerialization.data(withJSONObject: ["tokensIn": 12, "tokensOut": 3, "modelId": model])
+            return ["type": "say", "say": "api_req_started", "ts": 1797076800000 + offset,
+                    "text": String(decoding: payload, as: UTF8.self)]
+        }
+        try JSONSerialization.data(withJSONObject: messages).write(to: task.appendingPathComponent("ui_messages.json"))
+        let fresh = UsageCollector.collectUsageSnapshotForTests(additionalHomeURL: root, includeExperimentalAgentSources: true)
+        let buckets = try TeamSyncProtocol.dailyBuckets(snapshot: fresh)
+        try expect(buckets.count == 2 && buckets.first(where: { $0.model == "vendor/model" })?.inputTokens == 12
+            && buckets.first(where: { $0.model == "local-path-model" })?.inputTokens == 12 * paths.count,
+            "Path redaction lost usage or rewrote a provider-qualified ID")
+        var cached = exactSnapshot()
+        for path in paths {
+            cached.daily[0].atomicUsage?[0].model = path
+            let build = try TeamSyncProtocol.dailyBucketBuild(snapshot: cached)
+            try expect(build.buckets.isEmpty && build.omittedIncompleteBucketCount == 1, "Cached path escaped")
+        }
+        cached.daily[0].totalTokens = 0
+        cached.daily[0].atomicUsage = [DailyAtomicUsage(tool: "Codex", model: paths[0], inputTokens: 0,
+            outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0)]
+        let corrections = try TeamSyncProtocol.dailyBuckets(snapshot: cached)
+        try expect(corrections.isEmpty, "A zero correction exported the original path")
+    }
 
     private static func exactSnapshot() -> UsageSnapshot {
         UsageSnapshot(

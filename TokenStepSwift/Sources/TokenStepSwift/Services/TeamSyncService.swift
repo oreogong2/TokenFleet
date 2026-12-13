@@ -557,9 +557,26 @@ actor TeamSyncService {
                 throw TeamSyncProtocolError.credentialsUnavailable
             }
             let bucketBuild = try TeamSyncProtocol.dailyBucketBuild(snapshot: snapshot)
+            // Re-uploading an acknowledged path under a new key would double
+            // count it. The original key must never leave this device again.
+            var legacyPaths = Set<String>()
+            if bucketBuild.buckets.contains(where: { $0.model == UsageModelPrivacy.redacted }) {
+                let separator = TeamSyncProtocolConfiguration.naturalKeySeparator
+                for (key, hash) in state.syncedBucketHashes where hash != TeamSyncProtocolConfiguration.deletedLedgerMarker {
+                    var parts = key.components(separatedBy: separator)
+                    guard parts.count == 5, UsageModelPrivacy.isPath(parts[3]) else { continue }
+                    parts[3] = UsageModelPrivacy.redacted
+                    legacyPaths.insert(parts.joined(separator: separator))
+                }
+            }
+            state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
             var pending: [(bucket: TeamSyncDailyBucket, hash: String)] = []
             for bucket in bucketBuild.buckets {
                 if let earliest = state.uploadNotBeforeDate, bucket.date < earliest { continue }
+                if !legacyPaths.isEmpty, legacyPaths.contains(bucket.naturalKey) {
+                    state.lastOmittedIncompleteBucketCount += 1
+                    continue
+                }
                 let hash = try TeamSyncProtocol.contentHash(for: bucket)
                 if force || state.syncedBucketHashes[bucket.naturalKey] != hash {
                     pending.append((bucket, hash))
@@ -569,8 +586,6 @@ actor TeamSyncService {
             // deletion rather than a temporarily unavailable collector. Keep
             // all absent natural keys in the local ledger and never synthesize
             // a tombstone, including during force sync.
-            state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
-
             let generatedAt = TeamSyncProtocol.generatedAt(now)
             for chunkStart in stride(
                 from: 0,

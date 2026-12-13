@@ -493,7 +493,12 @@ function renderLoading(root) {
   root.innerHTML = `<main id="main-content" class="community-shell"><div class="community-loading" role="status"><span>TF</span><p>正在读取匿名社群榜…</p></div></main>`;
 }
 
-function renderError(root, error) {
+export function renderError(root, error, route, filters) {
+  if (error?.status === 422 && filters?.period === "365d") {
+    const shorter = localHref({ ...route, filters: { ...filters, period: "90d" } });
+    root.innerHTML = `<main id="main-content" class="community-shell">${publicHeader({ title: "近 365 天的榜单暂不可用", description: "当前服务可能还不支持这个时间范围。切换到近 90 天会保留你的工具和模型筛选。" })}<section class="community-empty error"><a class="secondary-button" href="${escapeHTML(shorter)}">查看近 90 天</a><button class="secondary-button" type="button" data-community-action="retry">重试</button></section></main>`;
+    return;
+  }
   const missing = error?.status === 404;
   root.innerHTML = `<main id="main-content" class="community-shell">${publicHeader({ title: missing ? "这份公开资料不存在" : "社群榜暂时读不到", description: missing ? "对方可能已关闭参与，或成员已被禁用。私有历史不会因此删除。" : "公开接口没有返回可用数据，请稍后再试。" })}<section class="community-empty error"><span>${missing ? "404" : "!"}</span><p>${escapeHTML(error?.message || "未知错误")}</p><button class="secondary-button" type="button" data-community-action="retry">重试</button></section><div class="community-toast" aria-live="polite"></div></main>`;
 }
@@ -733,7 +738,7 @@ export function mountCommunityApp({
       root.querySelector("#main-content")?.focus({ preventScroll: true });
     } catch (error) {
       if (!active()) return;
-      renderError(root, error);
+      renderError(root, error, route, filters);
     }
   };
 

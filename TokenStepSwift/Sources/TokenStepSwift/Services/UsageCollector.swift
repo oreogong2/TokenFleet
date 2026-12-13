@@ -2041,11 +2041,19 @@ enum UsageCollector {
             for path in paths.sorted() {
                 if let values = try anchors(path), !values.isEmpty { copiesWithUsage.append((path, values)) }
             }
-            guard copiesWithUsage.count > 1, let best = copiesWithUsage.max(by: {
-                ($0.1.last!.usage.totalTokens, $0.1.count) < ($1.1.last!.usage.totalTokens, $1.1.count)
-            }) else { continue }
-            for (path, values) in copiesWithUsage where path != best.0 {
-                if !contains(best.1, values) { incomplete = true }
+            // After a counter reset a longer stream may end below its prefix.
+            // Any ordered superset must be longest. Equal-length supersets are identical.
+            guard copiesWithUsage.count > 1,
+                  let longest = copiesWithUsage.max(by: { $0.1.count < $1.1.count }) else { continue }
+            var best = longest
+            if !copiesWithUsage.allSatisfy({ $0.0 == longest.0 || contains(longest.1, $0.1) }) {
+                // Keep the existing local estimate for divergent copies and block exact sync.
+                incomplete = true
+                best = copiesWithUsage.max(by: {
+                    ($0.1.last!.usage.totalTokens, $0.1.count) < ($1.1.last!.usage.totalTokens, $1.1.count)
+                }) ?? longest
+            }
+            for (path, _) in copiesWithUsage where path != best.0 {
                 excluded.insert(path)
             }
         }
@@ -2810,6 +2818,14 @@ enum UsageCollector {
                     if let uuid = record.claudeUUID, let request = record.requestID {
                         link("uuid-request:" + uuid, "request:" + request)
                     }
+                }
+                // Resolve request-only fragments through a unique UUID bridge
+                // even when the final response no longer carries a request ID.
+                for record in records {
+                    guard let uuid = record.claudeUUID, let request = record.requestID,
+                          resolve("uuid-request:" + uuid) == "request:" + request,
+                          let response = resolve("uuid:" + uuid) else { continue }
+                    link("request:" + request, response)
                 }
             }
             var indices: [String: Int] = [:]
@@ -3670,6 +3686,7 @@ enum UsageCollector {
 
     private static func kimiCodeModelAlias(_ value: String?) -> String? {
         guard let value = nonEmptyString(value) else { return nil }
+        if UsageModelPrivacy.isPath(value) { return UsageModelPrivacy.redacted }
         return nonEmptyString(value.split(separator: "/").last.map(String.init))
     }
 
@@ -7231,6 +7248,7 @@ enum UsageCollector {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
         let value = collapsed.isEmpty ? "unknown" : collapsed
+        if UsageModelPrivacy.isPath(value) { return UsageModelPrivacy.redacted }
         let limited = value.unicodeScalars.prefix(128).map(String.init).joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return limited.isEmpty ? "unknown" : limited

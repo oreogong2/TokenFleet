@@ -2,9 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createCommunityApiClient } from "../community-api.js";
 import { publicRateRows } from "../community-prices.js";
-import { breakdownList, capabilityDirectory, publicTrend } from "../community-app.js";
+import { breakdownList, capabilityDirectory, publicTrend, renderError } from "../community-app.js";
 import { normalizePublicMemberDetail, communityHref, parseCommunityRoute } from "../community-contract.js";
 import { buildCommunityPosterModel } from "../community-poster.js";
+
+test("an older server rejecting the year offers an explicit shorter range with the same filters", () => {
+  const root = {};
+  renderError(root, {status: 422}, {kind: "profile", publicId: "member-1"},
+    {period: "365d", metric: "cost", tool: "Codex", model: "example-m"});
+  assert.match(root.innerHTML, /近 365 天的榜单暂不可用/);
+  assert.ok(root.innerHTML.includes("#/rank/p/member-1?period=90d&amp;metric=cost&amp;tool=Codex&amp;model=example-m"));
+});
 
 test("clearing the last filter overrides a direct annual deep link", () => {
   const location = new URL("https://team.example/rank?period=365d&metric=cost&tool=Codex");
@@ -53,7 +61,7 @@ test("annual URLs, both public reads and poster retain the rolling period", asyn
   await api.prices();
   assert.match(reads[0], /priced-leaderboard\?period=365d&metric=cost&tool=Gemini\+CLI&model=gemini-4-neon/);
   assert.match(reads[1], /priced-members\/one\?period=365d&metric=cost/);
-  assert.equal(reads[2], "/api/v1/public/price-catalog?include_gemini=1");
+  assert.equal(reads[2], "/api/v1/public/price-catalog?include_gemini=1&include_cursor=1");
   const focus = normalizePublicMemberDetail({ public_id: "one", nickname: "A", rank: 1,
     totals: {input_tokens: "100", priced_tokens: "45", unpriced: true, priced_costs_microunits: {USD: "1230000"}} });
   const poster = buildCommunityPosterModel({ filters, focus, leaderboard: { participants: [focus] },

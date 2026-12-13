@@ -30,6 +30,10 @@
       <div class="panel-head"><div><p>EXPERIMENTAL SOURCES</p><h2>实验 Agent 来源</h2></div><label class="switch"><input id="experimental" type="checkbox"><span></span></label></div>
       <p class="disclosure">一个总开关，默认开启，可随时关闭；显式关闭后会永久尊重。开启时会从下列固定目录的本机记录中只提取结构化 usage，自动覆盖以后加入总开关的新来源，并最多补计 365 天；不保存、展示或上传 prompt、回复或代码正文。ZCode 默认采集且不受此开关控制；Copilot OTel 仍需你自行开启 exporter，采集结果会按来源显示为 Copilot CLI 或 Copilot Chat。</p>
       <p class="disclosure">使用 T3 Code、Paseo、Orca 或 Claude 桌面版时，请在 Codex 或 Claude Code 下查看用量。只有本机留下用量记录的会话才能统计，同一份记录只算一次。</p>
+      <details class="disclosure"><summary>这些工具会检查哪些目录？</summary>
+        <p>从 T3 Code 和 Paseo 的本机配置中查找启用的日志目录。也会检查 Orca 的运行目录和账号目录，以及 Claude 桌面版的本地编程会话目录。额外目录仅限当前用户主目录内，跳过目录联接和符号链接。</p>
+        <p>默认配置文件为 <code>~/.t3/userdata/settings.json</code> 和 <code>~/.paseo/config.json</code>。关闭实验来源后，Codex 和 Claude Code 的默认目录仍会统计。</p>
+      </details>
       <div id="sources" class="sources"></div>
     </section>
     <section class="panel cursor">

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+import re
 import threading
 import time
 from typing import Hashable, Iterable, TypeVar
@@ -34,6 +35,13 @@ from .schemas import (
 )
 
 PUBLIC_DISTRIBUTION_LIMIT = 100
+# A legacy client may have used the absolute path to local weights as the
+# model ID. Group those rows before deriving any public labels or filter keys.
+_MODEL_PATH = r"^\s*([/\\]|(~|[A-Za-z]:|[Ff][Ii][Ll][Ee]:)[/\\])"
+_PUBLIC_MODEL = case(
+    (DailyUsage.model.regexp_match(_MODEL_PATH), "local-path-model"),
+    else_=DailyUsage.model,
+).label("model")
 PUBLIC_CAPABILITY_LABEL_LIMIT = 1000
 PUBLIC_SCAN_LIMIT_CODE = "public_projection_scan_limit_exceeded"
 MIXED_TIMEZONE_WARNING = (
@@ -277,7 +285,7 @@ def _base_public_usage_query(
             DailyUsage.usage_date,
             DailyUsage.timezone,
             DailyUsage.tool,
-            DailyUsage.model,
+            _PUBLIC_MODEL,
             DailyUsage.input_tokens,
             DailyUsage.output_tokens,
             DailyUsage.cache_read_tokens,
@@ -490,7 +498,7 @@ def _member_aggregates(
     session: Session, query: Select
 ) -> dict[str, MemberAggregate]:
     members: dict[str, MemberAggregate] = {}
-    model_identity = func.lower(DailyUsage.model).label("model_identity")
+    model_identity = func.lower(_PUBLIC_MODEL).label("model_identity")
     grouped_query = _grouped_usage_query(
         session,
         query,
@@ -498,7 +506,7 @@ def _member_aggregates(
             User.public_id,
             User.display_name,
             DailyUsage.tool,
-            DailyUsage.model,
+            _PUBLIC_MODEL,
             model_identity,
         ),
     )
@@ -528,9 +536,11 @@ def _member_aggregates(
 def _model_matches(model: str):
     """Match public model filters without splitting provider casing variants."""
 
+    if re.match(_MODEL_PATH, model):
+        raise HTTPException(status_code=422, detail="invalid public model label")
     # Normalize both operands in the active database. Python ``lower()`` and
     # SQLite/PostgreSQL ``lower()`` do not have identical Unicode behavior.
-    return func.lower(DailyUsage.model) == func.lower(literal(model))
+    return func.lower(_PUBLIC_MODEL) == func.lower(literal(model))
 
 
 def _add_database_identity_group(
@@ -674,7 +684,7 @@ def _available_model_labels(
     pairs = _database_identity_labels(
         session,
         public_scope_query,
-        dimension=DailyUsage.model,
+        dimension=_PUBLIC_MODEL,
         limit=PUBLIC_DISTRIBUTION_LIMIT,
     )
     return (
@@ -709,7 +719,7 @@ def _capability_model_labels(
     pairs = _database_identity_labels(
         session,
         public_scope_query,
-        dimension=DailyUsage.model,
+        dimension=_PUBLIC_MODEL,
     )
     limited = pairs[:PUBLIC_CAPABILITY_LABEL_LIMIT]
     return (
@@ -1054,7 +1064,7 @@ def build_public_member_detail(
     models = _distribution_aggregates(
         session,
         target_query,
-        dimension=DailyUsage.model,
+        dimension=_PUBLIC_MODEL,
         case_insensitive=True,
     )
     # Rolling periods already bound the number of dates. Only all-time

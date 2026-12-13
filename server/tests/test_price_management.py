@@ -550,6 +550,11 @@ def test_new_sources_do_not_break_beta15_catalog_hash_etag_or_other_price_update
     public = harness.client.get('/api/v1/public/price-catalog')
     body = public.json()
     assert len(full['prices']) == 2 and len(body['prices']) == 1
+    web_catalog = harness.client.get('/api/v1/public/price-catalog?include_gemini=1&include_cursor=1',
+                                     headers={'If-None-Match': public.headers['etag']})
+    assert web_catalog.status_code == 200
+    assert web_catalog.json() == full
+    assert harness.client.get('/api/v1/public/price-catalog?include_gemini=1').json() == body
     assert body['prices'] == initial.json()['prices']
     assert body['revision'] == full['revision'] > initial.json()['revision']
     assert body['version'] != full['version']
@@ -565,6 +570,7 @@ def test_new_sources_do_not_break_beta15_catalog_hash_etag_or_other_price_update
     a = harness.enroll(admin_name='a_admin', user_name='a_member')
     b = harness.enroll(admin_name='b_admin', user_name='b_member')
     assert harness.signed_get(a, '/api/v1/device/price-catalog').json() == body
+    assert harness.signed_get(a, '/api/v1/device/price-catalog/extended').json() == body
     assert harness.signed_get(b, '/api/v1/device/price-catalog').json()['prices'] == []
     assert harness.client.get('/api/v1/price-management/catalog',
         headers=harness.auth('b_admin')).json()['prices'] == []

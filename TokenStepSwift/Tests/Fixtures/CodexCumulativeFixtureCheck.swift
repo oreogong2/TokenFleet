@@ -106,6 +106,19 @@ struct CodexCumulativeFixtureCheck {
             try expectEqual(roots.claude.count, 5, "Paseo, Orca and nested native Claude homes")
             let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots.codex, claudeRootURLs: roots.claude)
             try expectEqual(full.totals.tokens, 419, "one count per native session and Claude response")
+            let requestOnly = jsonLine(["type": "assistant", "timestamp": time, "requestId": "request-only",
+                "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            let uuidBridge = jsonLine(["type": "assistant", "timestamp": time, "requestId": "request-only",
+                "uuid": "uuid-bridge", "message": ["model": "claude-test", "usage": ["input_tokens": 1]]])
+            let responseOnly = jsonLine(["type": "assistant", "timestamp": time, "uuid": "uuid-bridge",
+                "message": ["model": "claude-test", "id": "result", "stop_reason": "end_turn",
+                            "usage": ["input_tokens": 12]]])
+            for lines in [[requestOnly, uuidBridge, responseOnly], [responseOnly, uuidBridge, requestOnly]] {
+                try write("bridge/a.jsonl", [lines[0]])
+                try write("bridge/b.jsonl", Array(lines.dropFirst()))
+                let joined = UsageCollector.collectUsageSnapshotForTests(claudeRootURLs: [home.appendingPathComponent("bridge")])
+                try expectEqual(joined.totals.tokens, 12, "request and final response share one UUID across files")
+            }
             for _ in 1...2 {
                 let incremental = UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
                     codexRoots: roots.codex, cacheURL: home.appendingPathComponent("fixture.sqlite"),
@@ -348,6 +361,41 @@ struct CodexCumulativeFixtureCheck {
                     codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
                     ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
                 try expectEqual(warm.totals.tokens, 120, "one contribution per physical rollout")
+            }
+        }
+        try withFixtureHome("history-mirror-counter-reset") { home in
+            let (short, _) = try segment(home, owner, [usage(100)])
+            let (complete, _) = try segment(home.appendingPathComponent("work"), owner, [
+                usage(100), usage(10, day: "2026-11-18"), usage(20, day: "2026-11-19")
+            ])
+            try writeSession(home: home, filename: "independent.jsonl", lines: [
+                sessionMeta(id: next, timestamp: "2026-11-20T10:00:00Z"),
+                turnContext(model: "gpt-5", timestamp: "2026-11-20T10:00:00Z"),
+                usage(7, day: "2026-11-20")
+            ])
+            let roots = [short, complete].map { $0.deletingLastPathComponent() }
+            func incremental() -> UsageSnapshot {
+                UsageCollector.collectIncrementalCodexAndProxySnapshotForTests(
+                    codexRoots: roots, cacheURL: home.appendingPathComponent("cache.sqlite"),
+                    ccSwitchDatabaseURL: home.appendingPathComponent("absent.sqlite"))
+            }
+            let full = UsageCollector.collectUsageSnapshotForTests(codexRoots: roots)
+            let cold = incremental()
+            let scans = UsageCollector.codexFullScanCountForTests(at: complete)
+            let warm = incremental()
+            try expectEqual(UsageCollector.codexFullScanCountForTests(at: complete), scans, "reuse cached reset history")
+            for snapshot in [full, cold, warm] {
+                try expectEqual(snapshot.totals.tokens, 127, "a shorter mirror cannot hide a reset and its tail")
+                try expectEqual(snapshot.sources["Codex"]?.counterResets, 1, "count the reset once")
+                try expectEqual(snapshot.daily.map(\.totalTokens), [100, 10, 10, 7], "preserve the independent day")
+                try expectEqual(snapshot.daily.flatMap { $0.atomicUsage ?? [] }.filter(\.breakdownComplete).count,
+                                4, "all four days remain eligible for sync")
+            }
+            // The short copy now diverges. Neither stream contains all the observations.
+            _ = try segment(home, owner, [usage(100), usage(120, day: "2026-11-18")])
+            for snapshot in [UsageCollector.collectUsageSnapshotForTests(codexRoots: roots), incremental(), incremental()] {
+                guard let first = snapshot.daily.first?.atomicUsage?.first, !first.breakdownComplete
+                else { throw FixtureFailure("divergent mirrors must not produce an exact correction") }
             }
         }
         try withFixtureHome("fork-switch-roots") { home in

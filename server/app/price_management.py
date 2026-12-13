@@ -216,12 +216,14 @@ def verified_prices(session: Session, org_id: str) -> list[PriceVersion]:
 
 
 def public_catalog(session: Session, org_id: str, *, legacy_client: bool = False,
-                   include_gemini: bool = False) -> dict:
+                   include_gemini: bool = False, include_cursor: bool = False) -> dict:
     prices = verified_prices(session, org_id)
     if legacy_client:
         hosts = LEGACY_CLIENT_SOURCE_HOSTS
         if include_gemini:
             hosts = hosts | {'aistudio.google.com'}
+        if include_cursor:
+            hosts = hosts | {'cursor.com', 'prod.cursor.com'}
         prices = [p for p in prices if urlsplit(p.source_url).hostname in hosts]
     fields = ('id', 'tool', 'model', 'currency', 'input_per_million', 'output_per_million',
               'cache_read_per_million', 'cache_write_per_million', 'effective_from',
@@ -249,7 +251,8 @@ def read_public_catalog(request: Request, session: Session = Depends(get_session
     _consume_public_read_limit(request)
     org = resolve_public_organization(session, settings.public_org_slug)
     result = public_catalog(session, org.id, legacy_client=True,
-                            include_gemini=request.query_params.get('include_gemini') == '1')
+                            include_gemini=request.query_params.get('include_gemini') == '1',
+                            include_cursor=request.query_params.get('include_cursor') == '1')
     headers = {'ETag': '"' + result['version'] + '"', 'Cache-Control': 'public, max-age=60'}
     if request.headers.get('If-None-Match') == headers['ETag']:
         return Response(status_code=304, headers=headers)

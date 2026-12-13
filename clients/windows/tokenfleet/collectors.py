@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import uuid
 import csv
 import hashlib
@@ -30,7 +31,7 @@ from .constants import (
     MAX_SOURCE_FILES,
     MAX_TOKEN_VALUE,
 )
-from .protocol import ProtocolError, validate_bucket
+from .protocol import ProtocolError, redact_model_path, validate_bucket
 
 SHANGHAI = timezone(timedelta(hours=8), name=ACCOUNTING_TIMEZONE)
 _IDES = ("Code", "Code - Insiders", "Cursor", "CodeBuddy", "Windsurf", "VSCodium", "Trae", "Trae CN")
@@ -283,6 +284,34 @@ class CodexScan:
     compressed_source: bool = False
 
 
+def _redirected(info: os.stat_result) -> bool:
+    # Path.is_junction is unavailable on Python 3.10/3.11. A junction is
+    # a reparse point, but Windows does not classify it as a symlink.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _profile_files(root: Path, pattern: str, extra_profile: bool) -> Iterable[Path]:
+    if not extra_profile:
+        yield from root.rglob(pattern)
+        return
+    # Prune before entering any redirected subtree, including archive roots.
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+            if _redirected(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(path.iterdir())
+            elif stat.S_ISREG(info.st_mode) and path.match(pattern):
+                yield path
+        except OSError:
+            continue
+
+
 def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], list[Path]]:
     """Only discover native log directories, never import an orchestrator's usage summary."""
     codex = [home / ".codex" / "sessions"]
@@ -299,7 +328,7 @@ def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], l
             cursor = home
             for part in path.relative_to(home).parts:
                 cursor /= part
-                if cursor.is_symlink() or getattr(cursor, "is_junction", lambda: False)():
+                if _redirected(cursor.lstat()):
                     return False
             return path.resolve().is_relative_to(base)
         except (ValueError, OSError, RuntimeError):
@@ -384,7 +413,7 @@ def _native_roots(home: Path, include_experimental: bool) -> tuple[list[Path], l
             return []
         try:
             return sorted(p for p in directory.iterdir() if p.name.startswith(prefix)
-                          and not p.name.startswith(".") and p.is_dir() and local(p))[:limit]
+                          and not p.name.startswith(".") and local(p) and p.is_dir())[:limit]
         except OSError:
             return []
 
@@ -431,21 +460,19 @@ def collect_usage(
     codex_paths, codex_history_paths = [], []
     for i, root in enumerate(codex_roots):
         for directory in (root, root.parent / "archived_sessions"):
-            if i and (directory.is_symlink() or getattr(directory, "is_junction", lambda: False)()):
-                continue
             # Apply the active limit after the date filter. A large archive of
             # unrelated old rollouts must not consume the recent-file budget.
             if directory == root:
                 history: list[Path] = []
-                active = _jsonl_files(directory, cutoff, history=history)
-                codex_paths.extend(p for p in active if not i or not p.is_symlink())
+                active = _jsonl_files(directory, cutoff, history=history, extra_profile=bool(i))
+                codex_paths.extend(active)
             else:
-                history = _jsonl_files(directory, datetime.min.replace(tzinfo=timezone.utc))
-            codex_history_paths.extend(p for p in history if not i or not p.is_symlink())
-            codex_history_paths.extend(p for p in directory.rglob("*.jsonl.zst")
+                history = _jsonl_files(directory, datetime.min.replace(tzinfo=timezone.utc), extra_profile=bool(i))
+            codex_history_paths.extend(history)
+            codex_history_paths.extend(p for p in _profile_files(directory, "*.jsonl.zst", bool(i))
                                        if p.is_file() and not p.is_symlink())
-    claude_paths = [p for i, root in enumerate(claude_roots) for p in _jsonl_files(root, cutoff)
-                    if not i or not p.is_symlink()]
+    claude_paths = [p for i, root in enumerate(claude_roots)
+                    for p in _jsonl_files(root, cutoff, extra_profile=bool(i))]
     if len(codex_paths) + len(claude_paths) > MAX_SOURCE_FILES:
         raise RuntimeError("too many local JSONL files to scan safely")
     diagnostics.source_files["Codex"] = len(codex_paths)
@@ -605,11 +632,12 @@ def _day_is_in_range(value: str, oldest: date, newest: date) -> bool:
     return oldest <= parsed <= newest
 
 
-def _jsonl_files(root: Path, cutoff: datetime, *, history: list[Path] | None = None) -> list[Path]:
-    if not root.is_dir():
+def _jsonl_files(root: Path, cutoff: datetime, *, history: list[Path] | None = None,
+                 extra_profile: bool = False) -> list[Path]:
+    if not extra_profile and not root.is_dir():
         return []
     found: list[Path] = []
-    for path in root.rglob("*.jsonl"):
+    for path in _profile_files(root, "*.jsonl", extra_profile):
         try:
             relative_parts = path.relative_to(root).parts
         except ValueError:
@@ -757,7 +785,7 @@ def _model(value: Any) -> str:
     )
     collapsed = " ".join(safe.split()) or "unknown"
     limited = collapsed[:128].strip()
-    return limited or "unknown"
+    return redact_model_path(limited or "unknown")
 
 
 def _parent_session_id(payload: dict[str, Any]) -> str | None:
@@ -1221,6 +1249,13 @@ def _collect_claude(
                         link(key, identity)
             if candidate.uuid_key and candidate.request_key:
                 link("request-for-" + candidate.uuid_key, candidate.request_key)
+        # A middle fragment can supply the only link between a request-only
+        # first row and a final response that kept just the UUID.
+        for candidate in responses.values():
+            if candidate.uuid_key and candidate.request_key:
+                response = aliases.get(candidate.uuid_key)
+                if response and aliases.get("request-for-" + candidate.uuid_key) == candidate.request_key:
+                    link(candidate.request_key, response)
         unique: dict[str, _ClaudeCandidate] = {}
         for (identity, _, _), candidate in responses.items():
             if not identity.startswith("response:"):
@@ -2154,7 +2189,7 @@ def _kimi_default_model(root: Path) -> str:
         for line in (root / "config.toml").read_text(encoding="utf-8").splitlines():
             key, separator, value = line.partition("=")
             if separator and key.strip() == "default_model":
-                fallback_model = (value.strip().strip("\"'").split("/")[-1].strip() or fallback_model)
+                fallback_model = (redact_model_path(value.strip().strip("\"'")).split("/")[-1].strip() or fallback_model)
                 break
     except (OSError, UnicodeError):
         pass
@@ -2180,13 +2215,13 @@ def _collect_kimi(roots: list[Path], cutoff: datetime) -> _SourceResult:
             if obj.get("type") == "config.update":
                 alias = _nonempty(obj.get("modelAlias"))
                 if alias:
-                    file_model = alias.split("/")[-1]
+                    file_model = redact_model_path(alias).split("/")[-1]
                 continue
             event = obj.get("event") if obj.get("type") == "context.append_loop_event" else obj
             if not isinstance(event, dict) or event.get("type") != "step.end" or not isinstance(event.get("usage"), dict):
                 continue
             timestamp = _temporal(obj.get("time")) or _temporal(event.get("time"))
-            raw_model = _first_string(event.get("model"), obj.get("model"), file_model) or file_model
+            raw_model = redact_model_path(_first_string(event.get("model"), obj.get("model"), file_model) or file_model)
             usage = _kimi_usage(event["usage"])
             if timestamp is None or usage is None or usage.total <= 0:
                 skipped += 1
@@ -3750,7 +3785,7 @@ def _aggregate(
     for record in records:
         if not record.counts.exact:
             continue
-        key = (record.day, record.tool, record.model)
+        key = (record.day, record.tool, redact_model_path(record.model))
         if key in excluded_keys:
             continue
         components = record.counts.bucket_components()

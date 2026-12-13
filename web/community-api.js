@@ -7,7 +7,7 @@ import {
 import { sanitizePublicFilters } from "./community-contract.js?v=rank-365-1";
 
 export const PUBLIC_API_PATHS = Object.freeze({
-  prices: "/api/v1/public/price-catalog?include_gemini=1",
+  prices: "/api/v1/public/price-catalog?include_gemini=1&include_cursor=1",
   capabilities: "/api/v1/public/capabilities",
   leaderboard: "/api/v1/public/priced-leaderboard",
   member: "/api/v1/public/priced-members",

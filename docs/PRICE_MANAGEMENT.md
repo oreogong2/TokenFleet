@@ -1,6 +1,6 @@
 # Unified public price catalog and weekly maintenance
 
-The server maintains one verified price book. For beta.15 compatibility, the public and signed-device catalog endpoints return only source hosts accepted by that client; new Cursor versions are available in the full price-management catalog and server-side estimates. Each view computes its own content hash after filtering and shares the monotonic revision. Existing clients continue receiving updates from supported providers; local Composer remains unpriced until a future client supports Cursor provenance.
+The server maintains one verified price book. The default public and signed-device catalog views keep the beta.15 source allowlist. The leaderboard explicitly requests `include_cursor=1` on the public endpoint to display verified Cursor rates alongside Gemini. The signed-device endpoints keep their existing source restrictions. Each view computes its own content hash after filtering and shares the monotonic revision. Local Composer remains unpriced until a client supports Cursor provenance.
 
 The server publishes only public prices with verified official-source provenance at `GET /api/v1/public/price-catalog`. Signed devices use `GET /api/v1/device/price-catalog` for their own organization. Schema and normalization versions and a monotonic catalog revision are explicit; the content hash and ETag change when the public catalog changes. Private prices, owner/organization identifiers and legacy prices without source evidence are excluded; the verified 2026-08-14 catalog is retained as history.
 

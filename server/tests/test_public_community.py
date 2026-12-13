@@ -514,6 +514,33 @@ def test_public_projection_exact_only_norm_cost_and_privacy_contract(harness) ->
     assert public_price["public_estimate"] is True
 
 
+def test_legacy_model_paths_stay_private_across_public_projections(harness) -> None:
+    _enable_alpha_public_board(harness)
+    person = _create_participant(harness, display_name="本机模型", public_profile_enabled=True)
+    device = _enroll_participant(harness, person)
+    paths = ["/Users/example/private/one", "~/private/two", r"\\private\share\three",
+             r"C:\private\four", "d:/private/five", "FiLe:///private/six"]
+    labels = paths + ["vendor/model", "local-path-model"]
+    uploaded = harness.signed_post(device, harness.usage_payload(
+        buckets=[_bucket(harness, model=model) for model in labels]))
+    assert uploaded.status_code == 200
+    public_id = person["participant"]["public_id"]
+    for endpoint in ("capabilities", "priced-leaderboard", f"priced-members/{public_id}"):
+        response = harness.client.get(f"/api/v1/public/{endpoint}")
+        assert response.status_code == 200
+        assert "private" not in response.text.lower()
+    expected = ["local-path-model", "vendor/model"]
+    catalog = harness.client.get("/api/v1/public/capabilities").json()
+    assert catalog["models"] == catalog["model_keys"] == expected
+    board = harness.client.get("/api/v1/public/leaderboard", params={"model": expected[0]}).json()
+    assert board["available_models"] == board["available_model_keys"] == expected
+    assert board["entries"][0]["primary_model"] == expected[0]
+    assert board["entries"][0]["metric_value"] == str(330 * (len(paths) + 1))
+    assert harness.client.get("/api/v1/public/leaderboard", params={"model": paths[0]}).status_code == 422
+    with harness.session_factory() as session:
+        assert set(session.scalars(select(DailyUsage.model).where(DailyUsage.device_id == device.id))) == set(labels)
+
+
 def test_public_model_projection_merges_case_variants_without_rewriting_ledger(
     harness,
 ) -> None:

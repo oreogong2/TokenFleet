@@ -1384,6 +1384,33 @@ INSERT INTO local_runtime_token_usage VALUES
             for path, contents in originals.items():
                 self.assertEqual(path.read_bytes(), contents)
 
+    def test_task_model_paths_are_merged_before_sync_without_losing_usage(self) -> None:
+        from tokenfleet.protocol import ProtocolError, daily_payload
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory).resolve()
+            paths = experimental_scan_paths(home)
+            local = ["/Users/example/private/a", "~/private/b", r"C:\private\c",
+                     "d:/private/d", r"\\private\share\e", "FiLe:///private/f"]
+            at = int(datetime.now(timezone.utc).timestamp()) * 1000
+            messages = [
+                {"type": "say", "say": "api_req_started", "ts": at + i,
+                 "text": json.dumps({"tokensIn": 12, "tokensOut": 3, "modelId": model})}
+                for i, model in enumerate(local + ["vendor/model"])
+            ]
+            for tool in ("Roo Code", "Kilo Code"):
+                write_jsonl(Path(paths[tool][0]) / "task/ui_messages.json", [messages])
+            result = collect_usage(home, include_experimental=True)
+            buckets = daily_payload(result.buckets, collector_version="test")["buckets"]
+            self.assertEqual(len(buckets), 4)
+            for tool in ("Roo Code", "Kilo Code"):
+                self.assertEqual({b["model"]: _bucket_total(b) for b in buckets if b["tool"] == tool},
+                                 {"vendor/model": 15, "local-path-model": 15 * len(local)})
+            for path in local:
+                with self.assertRaises(ProtocolError):
+                    daily_payload([dict(buckets[0], model=path, input_tokens=0, output_tokens=0)],
+                                  collector_version="test")
+
     def test_missing_ledger_schema_or_malformed_session_does_not_block_other_tools(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
             home = Path(directory).resolve()
@@ -1509,6 +1536,21 @@ INSERT INTO local_runtime_token_usage VALUES
             result = collect_usage(home, include_experimental=True)
             self.assertEqual(result.total_tokens, 419)
             self.assertEqual({row["tool"] for row in result.buckets}, {"Codex", "Claude Code"})
+
+    def test_claude_request_only_stream_joins_final_response_through_uuid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            home = Path(directory)
+            project = home / ".claude/projects/a"
+            start = {"type": "assistant", "timestamp": datetime.now(timezone.utc).isoformat(),
+                     "requestId": "req", "message": {"model": "m", "usage": {"input_tokens": 1}}}
+            bridge = dict(start, uuid="fragment")
+            final = {"type": "assistant", "timestamp": start["timestamp"], "uuid": "fragment",
+                     "message": {"id": "response", "model": "m", "usage": {"input_tokens": 12},
+                                 "stop_reason": "end_turn"}}
+            for rows in ([start, bridge, final], [final, bridge, start], [bridge, final, start]):
+                write_jsonl(project / "a.jsonl", rows[:1])
+                write_jsonl(project / "b.jsonl", rows[1:])
+                self.assertEqual(collect_usage(home).total_tokens, 12)
 
     def test_claude_enriched_id_uses_unique_uuid_and_preserves_distinct_responses(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
