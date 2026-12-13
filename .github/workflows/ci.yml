@@ -250,8 +250,20 @@ jobs:
           [[ "$(uname -m)" == "x86_64" ]]
           sysctl -n machdep.cpu.brand_string
 
-      - name: Install desktop verification tools
-        run: brew install ripgrep
+      - name: Install verified Intel ripgrep
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # Homebrew on Intel can build the entire LLVM and Rust toolchain from source.
+          package=ripgrep-15.1.0-x86_64-apple-darwin
+          curl -q --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+            --location --retry 3 --max-time 60 --output "$package.tar.gz" \
+            "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/$package.tar.gz"
+          printf '%s  %s\n' '64811cb24e77cac3057d6c40b63ac9becf9082eedd54ca411b475b755d334882' \
+            "$package.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$package.tar.gz" "$package/rg"
+          "$PWD/$package/rg" --version
+          echo "$PWD/$package" >> "$GITHUB_PATH"
 
       - name: Run non-GPU XCTest natively on Intel
         run: |
