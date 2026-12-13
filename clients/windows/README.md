@@ -32,6 +32,9 @@ issues a separate one-time code for every device.
   logged in plaintext and is not put in Windows roaming settings.
 - A Task Scheduler job every six hours, plus `status`, `preview`, `sync`,
   `open-rank`, and `uninstall` commands.
+- The dashboard shows local totals for today, this week and the last 365 days
+  (including today, Shanghai time). Today's community rank covers all linked
+  devices and loads separately, so an offline server cannot delay local totals.
 - Twenty-one experimental sources share one switch, including Gemini CLI,
   MiMo Code, MiniMax Code, Roo Code and the legacy Kilo Code extension. The switch
   defaults on and can be disabled from the local dashboard or with

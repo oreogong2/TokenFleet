@@ -19,19 +19,59 @@ function escapeHTML(value) {
   return String(value).replace(/[&<>"']/g, (char) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
 }
 
-async function load() {
-  $("#status").textContent = "正在刷新…";
-  const response = await fetch("/api/data", {cache: "no-store"});
-  if (!response.ok) throw new Error("本机统计暂时不可用");
-  const data = await response.json();
-  $("#today-total").textContent = formatTokens(data.today.total_tokens);
-  $("#week-total").textContent = formatTokens(data.week.total_tokens);
+let generation = 0;
+function showRank(data) {
   if (data.rank?.rank) {
     $("#rank").textContent = `#${data.rank.rank}`;
-    $("#rank-detail").textContent = `本期 ${formatTokens(Number(data.rank.metric_value || 0))} Token · 共 ${data.rank.total_entries} 人`;
+    $("#rank-detail").textContent = `账号合计 ${formatTokens(Number(data.rank.metric_value || 0))} Token · 共 ${data.rank.total_entries} 人`;
   } else {
     $("#rank").textContent = "—";
     $("#rank-detail").textContent = data.rank_error || "尚未进入公开名次";
+  }
+}
+
+async function loadRank(current) {
+  try {
+    const response = await fetch("/api/rank", {cache: "no-store"});
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (current === generation) showRank(result);
+  } catch {
+    if (current === generation) showRank({rank_error: "暂时无法读取社群名次"});
+  }
+}
+
+async function fetchLocal() {
+  let response = await fetch("/api/local", {cache: "no-store"});
+  // The previous dashboard process can briefly serve newer static files during an upgrade.
+  const combined = response.status === 404;
+  if (combined) response = await fetch("/api/data", {cache: "no-store"});
+  if (!response.ok) throw new Error("本机统计暂时不可用");
+  return {data: await response.json(), combined};
+}
+
+async function load() {
+  const current = ++generation;
+  $("#status").textContent = "正在刷新本机用量…";
+  let result;
+  try {
+    result = await fetchLocal();
+  } catch {
+    if (current !== generation) return;
+    showRank({rank_error: "本机统计暂时不可用，请刷新重试"});
+    throw new Error("本机统计暂时不可用");
+  }
+  if (current !== generation) return;
+  const {data, combined} = result;
+  $("#today-total").textContent = formatTokens(data.today.total_tokens);
+  $("#week-total").textContent = formatTokens(data.week.total_tokens);
+  $("#history-total").textContent = data.history ? formatTokens(data.history.total_tokens) : "—";
+  $("#history-days").textContent = data.history ? `有记录 ${data.history.active_days} 天` : "升级完成后重新打开查看";
+  if (combined || data.rank_error) {
+    showRank(data);
+  } else {
+    showRank({rank_error: "正在读取名次…"});
+    void loadRank(current);
   }
   $("#sync-success").textContent = data.sync?.last_success_at ? `上次成功：${data.sync.last_success_at}` : "尚未成功同步";
   $("#sync-error").textContent = data.sync?.last_error || "自动同步每 6 小时运行；登录和错过任务时补跑";
@@ -106,7 +146,9 @@ async function run(action) {
   try {
     await action();
   } catch (error) {
-    try { await load(); } catch (_) {}
+    if (action !== load) {
+      try { await load(); } catch (_) {}
+    }
     $("#status").textContent = error.message;
   }
 }
