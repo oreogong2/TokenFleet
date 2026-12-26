@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-APP_VERSION = "0.1.0-beta.18"
+APP_VERSION = "0.1.0-beta.19"
 COLLECTOR_VERSION = "0.2.0-windows.9"
 SCHEMA_VERSION = 1
 DEFAULT_HISTORY_DAYS = 365

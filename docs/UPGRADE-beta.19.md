@@ -1,4 +1,34 @@
-# TokenFleet beta.19 升级说明（开发预览，尚未发布）
+# TokenFleet beta.19 升级说明
+
+## 在原电脑上升级
+
+1. 先退出旧版，保留原程序、源码目录、设备连接与日志。不要卸载、复制其他设备的配置或重新领码。
+2. 打开 [GitHub 发布页](https://github.com/oreogong2/TokenFleet/releases/tag/v0.1.0-beta.19)，核对完整的 40 位提交号。官方社群成员可在[安装页](https://token.ipwriter.com/install)选择系统，检查版本是 beta.19 且提交号完全相同，再复制命令到新目录运行。自建社群请先完成下方服务端升级，沿用原地址。
+3. 已有官方源码完整副本也可以在原仓库中执行以下命令。将占位符替换为发布页的完整提交号，任何一步未通过都应停止。
+
+~~~bash
+git fetch --no-tags origin refs/tags/v0.1.0-beta.19
+git rev-parse "FETCH_HEAD^{commit}"
+# 核对与正式发布页中的完整提交号相同后再检出
+git checkout --detach <reviewed-commit-sha>
+git rev-parse HEAD
+~~~
+
+核对最后一行与发布页完全一致。按原来的安装模式在仓库根目录二选一，替换原社群 HTTPS 地址。纯本地 Mac 用户继续使用 --local-only。
+
+Mac 终端
+
+~~~bash
+bash script/install_from_source.sh --enable-community-sync --community-server <原社群HTTPS地址>
+~~~
+
+Windows PowerShell
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\clients\windows\install.ps1 -CommunityServer <原社群HTTPS地址>
+~~~
+
+4. 打开客户端检查版本与原昵称。首次采集需要时间，数据更新后核对最近成功上传时间。Windows 可运行 tokenfleet status 查看版本以外的同步信息。出现问题只反馈系统版本、客户端版本、使用工具和脱敏计数，勿发送连接码或原始日志。
 
 ## 成员会看到什么
 
@@ -21,7 +51,7 @@ Windows 安装和同步共用操作锁。Mac 确认升级后会先退出，下�
 
 ## 部署和退回顺序
 
-1. 发布前先在可丢弃的数据库中校验迁移、回滚和重升，备份生产数据。正式发布时更新版本标记和安装文档，公布本次完整提交。开发分支没有正式安装指令。保持 web/desktop-release.json 指向已正式发布的上一版。只有在新客户端发布并核对 GitHub 正式 tag 的完整 SHA 后，才单独更新并部署该文件。版本号和 SHA 均须匹配正式发布，切勿使用分支名。
+1. 发布前先在可丢弃的数据库中校验迁移、回滚和重升，备份生产数据。正式发布时更新版本标记和安装文档，公布本次完整提交。保持 web/desktop-release.json 指向已正式发布的上一版。只有在新客户端发布并核对 GitHub 正式 tag 的完整 SHA 后，才单独更新并部署该文件。版本号和 SHA 均须匹配正式发布，切勿使用分支名。
 2. 先部署服务端并应用 Alembic `ab2612260001`，再更新网页。旧版客户端仍可上传原有字段。旧服务端会拒绝带新字段的请求，不要先发客户端。
 3. 按[计价说明](PRICE_MANAGEMENT.md)核验候选价格、预览及授权范围。更新服务端和客户端本身不会向生产库导入单价。先检查旧版目录、扩展目录、本人年报和公开权限。
 4. 在原电脑、原安装目录按正式 Release 公布的完整提交原位升级，Mac 和 Windows 保留设备、连接与日志。确认最近同步和自动同步模式，核对本机用量与服务器回执。不要卸载后重建昵称。
