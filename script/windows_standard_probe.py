@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from unittest.mock import patch
 
 
@@ -114,6 +115,41 @@ try {
         note("native scheduler failed; fallback used without injection")
     check(mode == "login" and scheduler.fallback_enabled(entry, python), "no login fallback")
     check(json.loads(run(*local_cmd, "status", "--json"))["sync_mode"] == "login", "wrong mode")
+    # Launch exactly the installed user-login command (no interactive logon on
+    # the hosted runner). No enrollment exists, so sync fails before networking.
+    # It must retry, and a second worker must exit without another attempt.
+    startup = scheduler._worker_command(entry, python)
+    check(scheduler._run_value() == subprocess.list2cmdline(startup), "unexpected Run value")
+    worker = subprocess.Popen(startup, cwd=root)
+    try:
+        state_path = root / "data/state.json"
+        def wait_for_attempt(count):
+            deadline = time.monotonic() + 100
+            while time.monotonic() < deadline:
+                check(worker.poll() is None, "login worker exited too early")
+                if state_path.is_file():
+                    state = json.loads(state_path.read_bytes())
+                    if state.get("consecutive_sync_failures", 0) >= count:
+                        check(not state.get("last_sync_at"), "offline retry marked successful")
+                        return
+                time.sleep(1)
+            raise RuntimeError("missing offline retry")
+
+        wait_for_attempt(1)
+        check(subprocess.run(startup, cwd=root, timeout=15).returncode == 0, "second worker did not exit")
+        wait_for_attempt(2)
+        note("login command, single instance, offline retry and no false receipt passed")
+    finally:
+        scheduler.clear_fallback()
+        try:
+            worker.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
+            raise
+    check(worker.returncode == 0, "worker did not stop after removing the login entry")
+    with patch.object(scheduler, "register", side_effect=scheduler.SchedulerError("access denied")):
+        check(scheduler.ensure_schedule(entry, python) == "login", "could not restore login fixture")
     run(*install)
     check((root / "app.previous/rollback-fixture").exists() and not marker.exists(), "upgrade did not swap app")
     check(hashlib.sha256(token.read_bytes()).digest() == digest, "upgrade changed local identity")

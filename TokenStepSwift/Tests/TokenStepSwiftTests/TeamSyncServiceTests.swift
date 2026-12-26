@@ -77,7 +77,8 @@ final class TeamSyncServiceTests: XCTestCase {
         let result = try await service.synchronize(snapshot: authoritativeSnapshot(date: "2026-08-08"), serverURL: origin, force: true, now: now)
         let requests = await http.requests
         XCTAssertTrue(requests.isEmpty)
-        XCTAssertEqual(result.lastSyncAt, now)
+        XCTAssertEqual(result.lastAttemptAt, now)
+        XCTAssertNil(result.lastSyncAt)
         XCTAssertEqual(result.uploadNotBeforeDate, "2026-08-09")
         XCTAssertTrue(result.syncedBucketHashes.isEmpty)
     }
@@ -839,10 +840,9 @@ final class TeamSyncServiceTests: XCTestCase {
         let requests = await http.requests
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(stateStore.state?.lastLedgerVersion, 1)
-        XCTAssertEqual(
-            stateStore.state?.lastSyncAt,
-            Date(timeIntervalSince1970: 1_786_240_100)
-        )
+        // Checking an unchanged snapshot cannot advance the confirmed upload time.
+        XCTAssertEqual(stateStore.state?.lastSyncAt, Date(timeIntervalSince1970: 1_786_240_000))
+        XCTAssertEqual(stateStore.state?.lastAttemptAt, Date(timeIntervalSince1970: 1_786_240_100))
     }
 
     func testEmptySnapshotKeepsSyncedHashAndDoesNotSendTombstone() async throws {

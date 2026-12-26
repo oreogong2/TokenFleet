@@ -21,21 +21,38 @@ try {
     if (-not (Get-LocalGroupMember -Group $users | Where-Object { $_.SID.Value -eq $account.SID.Value })) {
         Add-LocalGroupMember -Group $users -Member $account
     }
-    $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $secure)
     $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
-    $out = Join-Path $stage "result.log"
-    $err = Join-Path $stage "errors.log"
-    $child = Start-Process -FilePath $python -ArgumentList @("-I","-B","windows_standard_probe.py",$account.SID.Value) -Credential $credential -WorkingDirectory $stage -LoadUserProfile -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-    if (-not $child.WaitForExit(480000)) {
-        $child.Kill()
-        throw "Standard-user test timed out."
-    }
-    $child.WaitForExit()
-    # Only fixture diagnostics are needed. Never dump the environment or credentials.
-    Get-Content -LiteralPath $out | Where-Object { $_ -match '^TF-CI ' } | Write-Output
-    if ($child.ExitCode -ne 0 -or -not (Select-String -Path $out -Pattern '^TF-CI PASS$' -Quiet)) {
-        Get-Content -LiteralPath $err -Tail 32 | Write-Output
-        throw "Standard-user test failed."
+    # Own the process handle until both output streams and the exit code are read.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $python
+    $start.WorkingDirectory = $stage
+    $start.Arguments = "-I -B windows_standard_probe.py " + $account.SID.Value
+    $start.UserName = $name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $secure
+    $start.LoadUserProfile = $true
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $child = [System.Diagnostics.Process]::Start($start)
+    try {
+        $outputTask = $child.StandardOutput.ReadToEndAsync()
+        $errorTask = $child.StandardError.ReadToEndAsync()
+        if (-not $child.WaitForExit(480000)) {
+            $child.Kill()
+            throw "Standard-user test timed out."
+        }
+        $resultCode = $child.ExitCode
+        $messages = @($outputTask.Result -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^TF-CI ' })
+        $messages | Write-Output
+        Write-Output "TF-CI worker exit code $resultCode"
+        if ($null -eq $resultCode -or $resultCode -ne 0 -or $messages -notcontains "TF-CI PASS") {
+            $errorTask.Result -split "\r?\n" | Select-Object -Last 32 | Write-Output
+            throw "Standard-user test failed."
+        }
+    } finally {
+        $child.Dispose()
     }
 }
 finally {
