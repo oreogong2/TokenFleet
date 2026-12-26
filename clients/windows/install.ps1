@@ -4,6 +4,7 @@ param(
     [string]$CommunityServer,
     [switch]$ValidateOnly,
     [switch]$NoPathUpdate,
+    [switch]$FromUpgradeHelper,
     [switch]$NoOpen
 )
 
@@ -95,10 +96,26 @@ $runtimeRoot = Join-Path $installRoot "runtime"
 $runtimePython = Join-Path $runtimeRoot "Scripts\python.exe"
 $dashboardPidPath = Join-Path $dataRoot "local-dashboard.pid"
 $actionTokenPath = Join-Path $dataRoot "local-dashboard.token"
-$scheduledTaskWasRegistered = $null -ne (Get-ScheduledTask -TaskName "TokenFleet Community Sync" -ErrorAction SilentlyContinue)
-$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$runValue = "TokenFleetCommunitySync"
-$loginWasRegistered = $null -ne (Get-ItemPropertyValue -LiteralPath $runKey -Name $runValue -ErrorAction SilentlyContinue)
+New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+$operationLease = $null
+$installLease = $null
+try {
+    if (-not $FromUpgradeHelper) {
+        $operationLease = [IO.File]::Open((Join-Path $dataRoot "operation.lock"), 'OpenOrCreate', 'ReadWrite', 'None')
+    }
+    $installLease = [IO.File]::Open((Join-Path $dataRoot "installer.lock"), 'OpenOrCreate', 'ReadWrite', 'None')
+    $scheduledTaskWasRegistered = $null -ne (Get-ScheduledTask -TaskName "TokenFleet Community Sync" -ErrorAction SilentlyContinue)
+$loginWasRegistered = $false
+try {
+    $runRegistry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Run")
+    if ($null -ne $runRegistry) {
+        try { $loginWasRegistered = $null -ne $runRegistry.GetValue("TokenFleetCommunitySync", $null) }
+        finally { $runRegistry.Dispose() }
+    }
+}
+catch {
+    Write-Warning "Unable to check login startup. Will check scheduled sync independently."
+}
 $workerPython = Join-Path $installRoot "runtime\Scripts\pythonw.exe"
 $workerScript = Join-Path $installRoot "app\tokenfleet_cli.py"
 $stagingRoot = Join-Path $installRoot (".install-staging-" + [guid]::NewGuid().ToString("N"))
@@ -214,12 +231,6 @@ if (Test-Path -LiteralPath $dashboardPidPath) {
     & $runtimePython -B (Join-Path $appRoot "tokenfleet_cli.py") --version
     if ($LASTEXITCODE -ne 0) { throw "Installed application self-check failed." }
 
-$evidenceStart = Join-Path $dataRoot "codex-event-model-start"
-if (-not (Test-Path -LiteralPath $evidenceStart)) {
-    $firstFullDay = [DateTime]::UtcNow.AddHours(8).AddDays(1).ToString("yyyy-MM-dd", [cultureinfo]::InvariantCulture)
-    [System.IO.File]::WriteAllText($evidenceStart, $firstFullDay, [System.Text.Encoding]::ASCII)
-}
-
 $launcher = Join-Path $binRoot "tokenfleet.cmd"
 $entrypoint = Join-Path $appRoot "tokenfleet_cli.py"
 $launcherText = "@echo off`r`n`"$runtimePython`" `"$entrypoint`" %*`r`n"
@@ -228,23 +239,6 @@ $openLauncher = Join-Path $binRoot "tokenfleet-open.cmd"
 $openLauncherText = "@echo off`r`n`"$runtimePython`" `"$entrypoint`" open`r`n"
 [System.IO.File]::WriteAllText($openLauncher, $openLauncherText, [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText((Join-Path $installRoot ".installed"), "source-install-v3`r`n", [System.Text.UTF8Encoding]::new($false))
-
-if ($scheduledTaskWasRegistered -or $loginWasRegistered -or (Test-Path -LiteralPath $credentialPath)) {
-    $refreshScheduledTask = @'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from tokenfleet.scheduler import ensure_schedule, launch_worker
-script, python = Path(sys.argv[2]), Path(sys.argv[3])
-if ensure_schedule(script, python, upgrade=True) == "login":
-    launch_worker(script, python)
-    print("Scheduled task unavailable. Using current-user login startup.")
-'@
-    & $runtimePython -B -c $refreshScheduledTask $appRoot $entrypoint $runtimePython
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Could not confirm automatic sync. Run tokenfleet status or tokenfleet sync."
-    }
-}
 
 $shell = New-Object -ComObject WScript.Shell
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "TokenFleet.lnk"
@@ -274,10 +268,10 @@ if (-not (Test-Path -LiteralPath $credentialPath)) {
 Write-Output "The one-time code is requested with hidden input and is never placed in command history."
 Write-Output "Desktop and Start Menu shortcuts open the self-healing local statistics page."
 if (-not $NoOpen) {
-    Start-Process -FilePath $openLauncher | Out-Null
+    Start-Process -FilePath $openLauncher -WorkingDirectory $installRoot | Out-Null
 }
 elseif ($dashboardWasRunning) {
-    Start-Process -FilePath $runtimePython -ArgumentList @("`"$entrypoint`"", "_serve") -WindowStyle Hidden | Out-Null
+    Start-Process -WorkingDirectory $installRoot -FilePath $runtimePython -ArgumentList @("`"$entrypoint`"", "_serve") -WindowStyle Hidden | Out-Null
 }
 
 }
@@ -292,16 +286,31 @@ catch {
     }
     if (Test-Path -LiteralPath $workerScript) {
         if ($dashboardWasRunning) {
-            Start-Process -FilePath $runtimePython -ArgumentList @("`"$workerScript`"", "_serve") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+            Start-Process -WorkingDirectory $installRoot -FilePath $runtimePython -ArgumentList @("`"$workerScript`"", "_serve") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
         }
         if ($workerWasRunning) {
-            Start-Process -FilePath $workerPython -ArgumentList @("`"$workerScript`"", "_worker") -ErrorAction SilentlyContinue | Out-Null
+            Start-Process -WorkingDirectory $installRoot -FilePath $workerPython -ArgumentList @("`"$workerScript`"", "_worker") -ErrorAction SilentlyContinue | Out-Null
         }
     }
     throw
 }
 finally {
     if (Test-Path -LiteralPath $stagingRoot) {
-        Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+        Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# Publish automatic startup last. No rollback-sensitive step follows registration.
+if ($scheduledTaskWasRegistered -or $loginWasRegistered -or (Test-Path -LiteralPath $credentialPath)) {
+    try {
+        & $runtimePython -B $entrypoint _refresh-schedule
+        if ($LASTEXITCODE -ne 0) { throw "Schedule refresh failed" }
+    } catch {
+        Write-Warning "Could not confirm automatic sync. Run tokenfleet status or tokenfleet sync."
+    }
+}
+}
+finally {
+    if ($null -ne $installLease) { $installLease.Dispose() }
+    if ($null -ne $operationLease) { $operationLease.Dispose() }
 }

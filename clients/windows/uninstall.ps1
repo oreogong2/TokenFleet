@@ -22,7 +22,12 @@ if ((Split-Path -Parent $installRoot) -ne $expectedParent -or (Split-Path -Leaf 
 
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $runValue = "TokenFleetCommunitySync"
-$loginWasRegistered = $null -ne (Get-ItemPropertyValue -LiteralPath $runKey -Name $runValue -ErrorAction SilentlyContinue)
+$runRegistry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Run")
+$loginWasRegistered = $false
+if ($null -ne $runRegistry) {
+    try { $loginWasRegistered = $null -ne $runRegistry.GetValue($runValue, $null) }
+    finally { $runRegistry.Dispose() }
+}
 if ($loginWasRegistered) {
     Remove-ItemProperty -LiteralPath $runKey -Name $runValue -ErrorAction Stop
 }

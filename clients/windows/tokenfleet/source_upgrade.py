@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,35 @@ from urllib.parse import urlsplit
 
 REPOSITORY = "https://github.com/oreogong2/TokenFleet.git"
 VERSION = re.compile(r"([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})-beta\.([0-9]{1,6})")
+
+
+class OperationBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def operation_lock(directory: Path):
+    """Keep one OS-owned lease across sync, upgrade or installation. Never unlink it."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        lease = (directory / "operation.lock").open("a+b")
+        try:
+            lease.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            lease.close()
+            raise
+    except OSError as exc:
+        raise OperationBusy("另一个操作正在运行，或无法取得本机操作锁。") from exc
+    try:
+        yield
+    finally:
+        lease.close()
 
 
 def parts(version: str):
@@ -57,9 +87,21 @@ def install(pin: dict, origin: str, parent: int) -> None:
     if (not data["available"] or not url.hostname or url.scheme != "https"
             or origin != "https://" + url.netloc or url.username or url.password):
         raise ValueError("invalid source or version")
+    if sys.platform == "darwin":
+        stable = Path.home() / "Library/Application Support/TokenFleet"
+    elif sys.platform == "win32":
+        stable = Path(os.environ["LOCALAPPDATA"]) / "TokenFleet"
+    else:
+        raise ValueError("unsupported platform")
+    with operation_lock(stable / "data"):
+        _install_locked(data, origin, parent, stable)
+
+
+def _install_locked(data, origin, parent, stable):
     with tempfile.TemporaryDirectory(prefix="TokenFleet-upgrade-") as temp:
         root = Path(temp)
         checkout(root, data)
+        working = root
         if sys.platform == "darwin":
             for _ in range(60):
                 try:
@@ -72,12 +114,13 @@ def install(pin: dict, origin: str, parent: int) -> None:
             command = ["/bin/bash", "script/install_from_source.sh", "--enable-community-sync",
                        "--community-server", origin, "--yes"]
         elif sys.platform == "win32":
+            working = stable
             command = [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
                        "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", str(root / "clients/windows/install.ps1"),
-                       "-CommunityServer", origin]
+                       "-CommunityServer", origin, "-FromUpgradeHelper"]
         else:
             raise ValueError("unsupported platform")
-        subprocess.run(command, cwd=root, check=True)
+        subprocess.run(command, cwd=working, check=True)
 
 
 def main() -> int:
@@ -88,7 +131,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         install(vars(args), args.origin, args.parent)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+    except (OperationBusy, OSError, ValueError, KeyError, subprocess.SubprocessError):
         print("TokenFleet upgrade failed. Check Git, the approved release and the installation guide.", file=sys.stderr)
         if sys.platform == "darwin":
             subprocess.run(["/usr/bin/open", str(Path.home() / "Applications/TokenFleet.app")])

@@ -31,7 +31,7 @@ from .constants import (
     MAX_SOURCE_FILES,
     MAX_TOKEN_VALUE,
 )
-from .protocol import ProtocolError, redact_model_path, validate_bucket
+from .protocol import LOCAL_PATH_MODEL, ProtocolError, redact_model_path, validate_bucket
 
 SHANGHAI = timezone(timedelta(hours=8), name=ACCOUNTING_TIMEZONE)
 _IDES = ("Code", "Code - Insiders", "Cursor", "CodeBuddy", "Windsurf", "VSCodium", "Trae", "Trae CN")
@@ -229,6 +229,7 @@ class CollectionDiagnostics:
     )
     experimental_sources_enabled: bool = False
     scan_paths: dict[str, list[str]] = field(default_factory=dict)
+    model_hints: set[str] = field(default_factory=set)
     blocked_history_buckets: list[tuple[str, str, str]] = field(default_factory=list)
     zcode_status: str = "missing_db"
     cc_switch_status: str = "unsupported_in_windows_v1"
@@ -269,6 +270,7 @@ class CodexEvent:
     last: UsageCounts | None
     last_raw_total: int
     context_window: int
+    model_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -824,16 +826,6 @@ def _supports_codex_fork_boundary(version: Any) -> bool:
     except ValueError: return False
 
 
-def _model_evidence_start() -> str | None:
-    # The installer marks the first full local accounting day on this version.
-    # Older unknown buckets keep their keys, including on later upgrades.
-    marker = Path(__file__).resolve().parents[2] / "data" / "codex-event-model-start"
-    try:
-        return date.fromisoformat(marker.read_text(encoding="ascii")).isoformat()
-    except (OSError, ValueError):
-        return None
-
-
 def _scan_codex(path: Path) -> CodexScan:
     session_id: str | None = None
     created_at: datetime | None = None
@@ -852,7 +844,6 @@ def _scan_codex(path: Path) -> CodexScan:
         if path.suffix == '.zst': corrupt_compressed = True
         if not saw_own_boundary: unsafe_prefix = True
     model = "unknown"
-    evidence_start = _model_evidence_start()
     events: list[CodexEvent] = []
     for obj in _json_lines(
         path,
@@ -904,13 +895,14 @@ def _scan_codex(path: Path) -> CodexScan:
                 continue
         last_raw = info.get("last_token_usage")
         stamp = _parse_time(obj.get("timestamp"))
-        event_model = model
-        if model == "unknown" and evidence_start and (_day(stamp) or "") >= evidence_start:
-            event_model = _model(info.get("model") or payload.get("model"))
+        # The event hint is local-only. A beta.18 fallback must retain the
+        # identical natural key when this same usage is read after rollback.
+        hint = _model(info.get("model") or payload.get("model")) if model == "unknown" else None
         events.append(
             CodexEvent(
                 timestamp=stamp,
-                model=event_model,
+                model=model,
+                model_hint=hint if hint not in ("unknown", LOCAL_PATH_MODEL) else None,
                 cumulative_present="total_token_usage" in info,
                 cumulative=_normalize_codex(cumulative_raw),
                 cumulative_raw_total=_raw_usage_total(cumulative_raw),
@@ -1013,6 +1005,9 @@ def _collect_codex(
             history_incomplete = True
         records.extend(scan_records)
         incomplete_buckets.update(incomplete)
+        for event in scan.events:
+            if event.model_hint and len(diagnostics.model_hints) < 12:
+                diagnostics.model_hints.add(event.model_hint)
         diagnostics.exact_records["Codex"] += len(scan_records)
         diagnostics.skipped_records["Codex"] += skipped
     if history_incomplete:
@@ -3825,7 +3820,7 @@ def _aggregate(
         if key in excluded_keys:
             continue
         components = record.counts.bucket_components()
-        if key[2].lower() in DEEPSEEK_MODELS:
+        if any(components) and key[2].lower() in DEEPSEEK_MODELS:
             subtotal = peak.setdefault(key, [0, 0, 0])
             expensive = _peak_hour(record)
             if expensive is None:

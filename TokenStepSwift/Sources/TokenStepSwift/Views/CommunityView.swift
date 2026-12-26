@@ -471,7 +471,8 @@ private struct PersonalUsageSheet: View {
                 Divider()
             }
             line(L("上次刷新"), TokenStepFormat.generatedTime(appState.snapshot.generatedAt))
-            line(L("上次同步"), state?.lastSyncAt?.formatted(date: .abbreviated, time: .shortened) ?? L("尚未同步"))
+            line(L("上次检查"), state?.lastAttemptAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+            line(L("上次上传"), state?.lastSyncAt?.formatted(date: .abbreviated, time: .shortened) ?? L("尚未同步"))
             line(L("待上传日汇总"), pending.map(String.init) ?? "—", warning: (pending ?? 0) > 0)
             if let state, state.lastOmittedIncompleteBucketCount > 0 {
                 line(L("上轮未上传"), String(state.lastOmittedIncompleteBucketCount), warning: true)
@@ -483,6 +484,9 @@ private struct PersonalUsageSheet: View {
                 line(L("下次重试"), retry.formatted(date: .abbreviated, time: .shortened))
             }
             Divider()
+            if let hints = appState.snapshot.sources["Codex"]?.modelHints, !hints.isEmpty {
+                line(L("未确认型号 · 仅本机提示"), hints.joined(separator: "、"))
+            }
             ForEach(appState.snapshot.sources.keys.sorted(), id: \.self) { name in
                 if let source = appState.snapshot.sources[name] {
                     let status = source.status ?? "unknown"

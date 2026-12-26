@@ -7,16 +7,21 @@ from types import SimpleNamespace
 
 from test_local_dashboard import _request
 from tokenfleet.local_dashboard import dashboard_handler_class
-from tokenfleet.source_upgrade import check_pin, checkout, install
+from tokenfleet.source_upgrade import check_pin, checkout, install, operation_lock, OperationBusy
 
 
 class DashboardTests(unittest.TestCase):
     def test_actions_require_local_origin_and_action_token(self):
         client = Mock()
         client.personal_overview.return_value = {"devices": [{"label":"Mac 1"}]}
-        client.sync.return_value = SimpleNamespace(buckets=3)
-        client.source_release.return_value = {"version":"0.1.0-beta.19","commit":"a"*40,"available":True}
-        handler = dashboard_handler_class(Mock(), port=8643, action_token="x"*43, client_factory=lambda p:client)
+        client.sync.return_value = SimpleNamespace(buckets=3, omitted=0)
+        client.source_release.return_value = {"current":"0.1.0-beta.18","version":"0.1.0-beta.19","commit":"a"*40,"available":True}
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        paths = SimpleNamespace(root=root, data=root / "data", install_marker=root / ".installed")
+        paths.install_marker.touch()
+        handler = dashboard_handler_class(paths, port=8643, action_token="x"*43, client_factory=lambda p:client)
         def request(path, auth, body=b"{}"):
             headers = ("POST /api/" + path + " HTTP/1.1\r\nHost: 127.0.0.1:8643\r\n"
                        "Origin: http://127.0.0.1:8643\r\nX-TokenFleet-Action: 1\r\nX-TokenFleet-Token: " +
@@ -34,6 +39,41 @@ class DashboardTests(unittest.TestCase):
         self.assertIn(b"no-store",response)
         self.assertIn(b"Mac 1",response)
         self.assertEqual(request("upgrade","x"*43)[0],409)
+        from tokenfleet import local_dashboard as dash
+        from tokenfleet.source_upgrade import operation_lock
+        pin = json.dumps({"version":"0.1.0-beta.19","commit":"a"*40}).encode()
+        client.community_origin = "https://community.example"
+        with (patch.object(dash,"os", SimpleNamespace(name="nt")),
+              patch.object(dash,"_upgrade_process",None),
+              patch.object(dash,"subprocess") as child):
+            with operation_lock(paths.data):
+                self.assertEqual(request("sync","x"*43)[0],409)
+                self.assertEqual(request("upgrade","x"*43,pin)[0],409)
+            child.Popen.return_value.poll.return_value = None
+            self.assertEqual(request("upgrade","x"*43,pin)[0],202)
+            self.assertEqual(request("upgrade","x"*43,pin)[0],409)
+            self.assertEqual(request("sync","x"*43)[0],409)
+            self.assertEqual(child.Popen.call_count,1)
+            child.Popen.return_value.poll.return_value = 1
+            self.assertEqual(request("sync","x"*43)[0],200)
+            self.assertEqual(request("upgrade","x"*43,pin)[0],202)
+
+    def test_helper_holds_lock_by_account_for_entire_install(self):
+        from tokenfleet import source_upgrade
+        import os
+        pin = {"version":"0.1.0-beta.19","commit":"a"*40,"current":"0.1.0-beta.18"}
+        with tempfile.TemporaryDirectory() as root:
+            def running(data, origin, parent, stable):
+                with self.assertRaises(OperationBusy):
+                    with operation_lock(stable / "data"):
+                        self.fail("a concurrent sync started")
+                raise ValueError("simulated failed install")
+            with (patch.object(source_upgrade.sys,"platform","win32" if os.name == "nt" else "darwin"), patch.object(Path,"home",return_value=Path(root)), patch.dict(os.environ,{"LOCALAPPDATA":root}),
+                  patch.object(source_upgrade,"_install_locked",side_effect=running) as stage):
+                with self.assertRaisesRegex(ValueError,"simulated"):
+                    install(pin, "https://community.example", 1)
+                with operation_lock(stage.call_args.args[-1] / "data"):
+                    pass
 
     def test_manifest_order_and_downgrade_guard(self):
         pin = {"version":"0.1.0-beta.19","commit":"a"*40}
@@ -47,7 +87,11 @@ class DashboardTests(unittest.TestCase):
 
     def test_unverified_release_never_executes_installer(self):
         pin = {"version":"0.1.0-beta.19","commit":"a"*40,"current":"0.1.0-beta.18"}
-        with patch("subprocess.check_output",side_effect=["","b"*40]), patch("subprocess.run") as execute:
+        import os
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home",return_value=Path(tmp)),
+              patch("sys.platform", "win32" if os.name == "nt" else "darwin"),
+              patch.dict("os.environ", {"LOCALAPPDATA":tmp}),
+              patch("subprocess.check_output",side_effect=["","b"*40]), patch("subprocess.run") as execute):
             with self.assertRaises(ValueError):
                 install(pin, "https://community.example", 1)
             execute.assert_not_called()

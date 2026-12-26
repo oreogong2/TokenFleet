@@ -62,6 +62,7 @@ class WindowsSyncTests(unittest.TestCase):
         locks = Mock()
         with (tempfile.TemporaryDirectory() as root,
               patch.dict(sys.modules, {"msvcrt": locks}),
+              patch.object(scheduler, "is_registered", return_value=False),
               patch("time.time", side_effect=lambda: now[0]),
               patch("time.sleep", side_effect=tick),
               patch.object(scheduler, "fallback_enabled", side_effect=lambda _: len(sync_times) < 3)):
@@ -72,7 +73,27 @@ class WindowsSyncTests(unittest.TestCase):
             with patch.object(scheduler, "fallback_enabled", side_effect=[True, False]):
                 scheduler.run_worker(Path("app"), Path(root), duplicate)
             duplicate.assert_not_called()
-            self.assertEqual(locks.locking.call_count, 2)
+            self.assertGreaterEqual(locks.locking.call_count, 2)
+
+    def test_existing_task_survives_denied_upgrade_without_second_entry(self):
+        with (patch.object(scheduler,"is_registered",return_value=True),
+              patch.object(scheduler,"register",side_effect=scheduler.SchedulerError()),
+              patch.object(scheduler,"_run_value",side_effect=scheduler.SchedulerError()) as run):
+            self.assertEqual(scheduler.ensure_schedule(Path("app.py"),upgrade=True),"task")
+            self.assertEqual(scheduler.schedule_mode(Path("app.py")),"task")
+            run.assert_not_called()
+
+    def test_worker_recovers_after_transient_registry_failure(self):
+        with (patch.object(scheduler,"_run_value",return_value="c:/app/pythonw.exe app.py _worker"),
+              patch.object(scheduler,"_worker_command",return_value=["C:/App/pythonw.exe","app.py","_worker"])):
+            self.assertTrue(scheduler.fallback_enabled(Path("app.py")))
+        with (tempfile.TemporaryDirectory() as root,patch.dict(sys.modules,{"msvcrt":Mock()}),
+              patch("time.sleep") as sleep, patch.object(scheduler,"is_registered",return_value=False),
+              patch.object(scheduler,"fallback_enabled",side_effect=[scheduler.SchedulerError(),True,False])):
+            call = Mock()
+            scheduler.run_worker(Path("app"),Path(root),call)
+            sleep.assert_called_once_with(60)
+            call.assert_called_once()
 
     def test_uninstall_removes_both_entries(self):
         paths = Mock()
@@ -101,6 +122,13 @@ class TimeOfUseTests(unittest.TestCase):
         self.assertNotIn("deepseek_peak", _aggregate(rows + [self.record("2026-12-28",None)])[0])
         for label in ["unknown","router/deepseek-flash","deepseek-v4.1-flash"]:
             self.assertNotIn("deepseek_peak", _aggregate([self.record("2026-12-28",10,label)])[0])
+
+    def test_zero_marker_does_not_discard_real_peak(self):
+        real = self.record("2026-12-28",10)
+        zero = UsageRecord(real.day, real.tool, real.model, UsageCounts())
+        self.assertEqual(_aggregate([real]), _aggregate([zero,real]))
+        self.assertEqual(_aggregate([real]), _aggregate([real,zero]))
+        self.assertEqual(_aggregate([zero])[0]["input_tokens"],0)
 
     def test_weekend_holiday_and_unverified_calendar(self):
         for day in ["2026-12-26", "2027-01-01","2027-02-08","2027-10-06"]:
@@ -136,9 +164,11 @@ class AnnualEntryTests(unittest.TestCase):
                                                "cached_input_tokens":0,"total_tokens":10}}})
                       for day in (27,28)]
             path.write_text("".join(json.dumps(row)+"\n" for row in events))
-            with patch("tokenfleet.collectors._model_evidence_start",return_value="2026-12-28"):
-                scan = _scan_codex(path)
-            self.assertEqual([e.model for e in scan.events], ["unknown", "deepseek-flash"])
+            scan = _scan_codex(path)
+            self.assertEqual([e.model for e in scan.events], ["unknown", "unknown"])
+            self.assertEqual([e.model_hint for e in scan.events], ["deepseek-flash"] * 2)
             rows, _, _ = _codex_records(scan,None)
-            bucket = _aggregate(rows)[-1]
-            self.assertEqual(bucket["deepseek_peak"]["input_tokens"], 8)
+            buckets = _aggregate(rows)
+            self.assertEqual([b["model"] for b in buckets], ["unknown"] * 2)
+            self.assertNotIn("deepseek-flash",json.dumps(buckets))
+            self.assertEqual(sum(b["input_tokens"] for b in buckets),16)

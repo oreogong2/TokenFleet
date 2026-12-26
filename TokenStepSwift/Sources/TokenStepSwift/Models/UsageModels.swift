@@ -779,6 +779,7 @@ struct SourceInfo: Codable {
     var inheritedRecords: Int?
     var inheritedTokens: Int?
     var unknownBreakdownRecords: Int?
+    var modelHints: [String]?
     var accountingRevision: Int?
     var recalibratedFromRevision: Int?
     var tokenBreakdown: SourceTokenBreakdown?
@@ -799,6 +800,7 @@ struct SourceInfo: Codable {
         case inheritedRecords = "inherited_records"
         case inheritedTokens = "inherited_tokens"
         case unknownBreakdownRecords = "unknown_breakdown_records"
+        case modelHints = "model_hints"
         case accountingRevision = "accounting_revision"
         case recalibratedFromRevision = "recalibrated_from_revision"
         case tokenBreakdown = "token_breakdown"

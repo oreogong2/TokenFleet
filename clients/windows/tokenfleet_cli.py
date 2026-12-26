@@ -10,6 +10,7 @@ import webbrowser
 from pathlib import Path
 
 from tokenfleet.client import TokenFleetClient
+from tokenfleet.source_upgrade import operation_lock
 from tokenfleet.collectors import (
     experimental_scan_paths,
     import_cursor_csv,
@@ -73,6 +74,7 @@ def _parser() -> argparse.ArgumentParser:
     cursor_delete = cursor_commands.add_parser("delete", help="删除 Cursor 导入归档")
     cursor_delete.add_argument("--json", action="store_true", dest="as_json")
 
+    commands.add_parser("_refresh-schedule", help=argparse.SUPPRESS)
     worker = commands.add_parser("_worker", help=argparse.SUPPRESS)
     worker.add_argument("--delay", type=int, default=0)
     commands.add_parser("_serve", help=argparse.SUPPRESS)
@@ -146,13 +148,22 @@ def _connect(args: argparse.Namespace, paths: ClientPaths) -> int:
         _schedule(0)
     else:
         summary = _sync_and_schedule(client)
-        print(f"首次同步完成：{summary.buckets} 个日聚合，{summary.total_tokens} Token")
+        print(f"首次检查：已确认 {summary.buckets} 条，跳过 {summary.omitted} 条")
     return 0
 
 
 def _preview(args: argparse.Namespace, paths: ClientPaths) -> int:
     result = _client(paths).preview()
     _print_value(_preview_value(result), as_json=args.as_json)
+    return 0
+
+
+def _refresh_schedule(_args, paths: ClientPaths) -> int:
+    script = Path(__file__).resolve()
+    if not paths.install_marker.is_file() or script.parent != paths.root / "app":
+        raise SchedulerError("请在安装目录刷新自动同步")
+    if ensure_schedule(script, upgrade=True) == "login":
+        launch_worker(script, delay=60)
     return 0
 
 
@@ -184,6 +195,7 @@ def _sync(args: argparse.Namespace, paths: ClientPaths) -> int:
     summary = _sync_and_schedule(_client(paths))
     value = {
         "bucket_count": summary.buckets,
+        "omitted": summary.omitted,
         "total_tokens": summary.total_tokens,
         "created": summary.created,
         "updated": summary.updated,
@@ -370,10 +382,14 @@ def main(argv: list[str] | None = None) -> int:
             "open-rank": lambda _args, selected: _open_rank(selected),
             "experimental": _experimental,
             "cursor": _cursor,
+            "_refresh-schedule": _refresh_schedule,
             "_worker": lambda args, p: run_worker(Path(__file__), p.data, _client(p).sync, args.delay),
             "_serve": lambda _args, selected: serve_dashboard(selected),
             "uninstall": _uninstall,
         }
+        if args.command in {"connect", "sync", "uninstall"}:
+            with operation_lock(paths.data):
+                return handlers[args.command](args, paths)
         return handlers[args.command](args, paths)
     except (
         CredentialError,

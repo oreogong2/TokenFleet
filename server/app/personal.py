@@ -84,7 +84,9 @@ def overview(session: Session, principal: DevicePrincipal, limit: int, *, now=No
                    DailyUsage.cache_read_tokens, DailyUsage.cache_write_tokens).where(
         DailyUsage.org_id == org.id, DailyUsage.user_id == user.id,
         DailyUsage.completeness == "exact", DailyUsage.is_deleted.is_(False),
-        DailyUsage.usage_date.between(first, today))
+        DailyUsage.usage_date.between(first, today),
+        (DailyUsage.input_tokens > 0) | (DailyUsage.output_tokens > 0) |
+        (DailyUsage.cache_read_tokens > 0) | (DailyUsage.cache_write_tokens > 0))
     # Sum in Python integers: exact totals can exceed BIGINT across devices.
     daily, recent, ytd, months, growth = (Counter() for _ in range(5))
     active = set()

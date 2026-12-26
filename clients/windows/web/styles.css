@@ -9,3 +9,5 @@
 #personal-content :is(th,td):first-child {text-align:left}
 #personal-content th {color:var(--green)}
 #sync-now {background:var(--green);color:white}
+.health-sources .inactive{color:#54605a;background:#f0f1ef;border-color:#9ca7a0}
+#sync-message:not(:empty){font-weight:600;padding:10px;border-left:3px solid var(--green);background:#edf6ef}

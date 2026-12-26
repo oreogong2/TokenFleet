@@ -236,7 +236,6 @@ enum UsageCollector {
 
         let roots = nativeRoots(homeURL: FileManager.default.homeDirectoryForCurrentUser,
                                 includeExperimental: includeExperimentalAgentSources)
-        _ = modelEvidenceStartDay
         let cacheLoad = loadCache()
         var cache = cacheLoad.cache
         var livePaths = Set<String>()
@@ -1459,6 +1458,7 @@ enum UsageCollector {
                 inheritedRecords: diagnostics.inheritedRecords,
                 inheritedTokens: diagnostics.inheritedTokens,
                 unknownBreakdownRecords: diagnostics.unknownBreakdownRecords,
+                modelHints: diagnostics.modelHints,
                 accountingRevision: codexAccountingRevision,
                 tokenBreakdown: SourceTokenBreakdown(
                     processedTokens: breakdown.totalTokens,
@@ -1547,6 +1547,7 @@ enum UsageCollector {
         var diagnostics = cached.diagnostics
         var cursor = cached.cursor
         diagnostics.rawRecords += tail.events.count
+        diagnostics.noteHints(tail.events.compactMap(\.modelHint))
         var seenRequestIDs = Set(records.compactMap(\.requestID))
         let scan = CodexSessionScan(
             canonicalSessionID: cached.sessionID,
@@ -1709,28 +1710,6 @@ enum UsageCollector {
         )
     }
 
-    // A model is part of the server natural key. Relabelling a previously
-    // uploaded "unknown" bucket without its old receipt would double-count it.
-    private static let modelEvidenceStartDay: String? = {
-        let marker = AppPaths.settingsJSON.deletingLastPathComponent()
-            .appendingPathComponent("codex-event-model-start")
-        do {
-            if !FileManager.default.fileExists(atPath: marker.path) {
-                let next = calendar.date(byAdding: .day, value: 1, to: Date())!
-                try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data(dayFormatter.string(from: next).utf8).write(to: marker, options: .withoutOverwriting)
-            }
-            let start = try String(contentsOf: marker, encoding: .utf8)
-            return ServerTokenPriceCatalog.validDay(start) ? start : nil
-        } catch { return nil }
-    }()
-
-    private static func eventModel(_ current: String, timestamp: String?, candidate: String?) -> String {
-        guard current == "unknown", let candidate, let timestamp, let day = dayString(fromISO: timestamp),
-              let start = modelEvidenceStartDay, day >= start else { return current }
-        return modelKey(candidate)
-    }
-
     private static func scanCodexSessionTail(
         at path: URL,
         fromOffset offset: UInt64,
@@ -1783,8 +1762,9 @@ enum UsageCollector {
                         CodexTokenEvent(
                             timestamp: timestamp,
                             timestampEpoch: timestamp.flatMap(parseISO)?.timeIntervalSince1970,
-                            model: eventModel(currentModel, timestamp: timestamp,
-                                candidate: info["model"] as? String ?? payload?["model"] as? String),
+                            model: currentModel,
+                            modelHint: currentModel == "unknown"
+                                ? modelKey(info["model"] as? String ?? payload?["model"] as? String) : nil,
                             cumulativePresent: info.keys.contains("total_token_usage"),
                             cumulative: (info["total_token_usage"] as? [String: Any]).map(normalizeCodexUsage),
                             last: (info["last_token_usage"] as? [String: Any]).map(normalizeCodexUsage),
@@ -2216,8 +2196,9 @@ enum UsageCollector {
                         CodexTokenEvent(
                             timestamp: timestamp,
                             timestampEpoch: timestamp.flatMap(parseISO)?.timeIntervalSince1970,
-                            model: eventModel(currentModel, timestamp: timestamp,
-                                candidate: info["model"] as? String ?? payload?["model"] as? String),
+                            model: currentModel,
+                            modelHint: currentModel == "unknown"
+                                ? modelKey(info["model"] as? String ?? payload?["model"] as? String) : nil,
                             cumulativePresent: cumulativePresent,
                             cumulative: cumulative,
                             last: last,
@@ -2335,6 +2316,7 @@ enum UsageCollector {
         cursor: CodexDeltaCursor
     ) {
         var diagnostics = CodexCollectionDiagnostics(rawRecords: scan.events.count)
+        diagnostics.noteHints(scan.events.compactMap(\.modelHint))
         var records: [UsageRecord] = []
         if scan.historyBaseUnresolved == true {
             diagnostics.unresolvedHistory = true
@@ -8413,6 +8395,7 @@ private struct CodexTokenEvent: Codable {
     var timestamp: String?
     var timestampEpoch: TimeInterval? = nil
     var model: String
+    var modelHint: String? = nil
     var cumulativePresent: Bool
     var cumulative: TokenUsageCounts?
     var last: TokenUsageCounts?
@@ -8466,7 +8449,19 @@ private struct CodexCollectionDiagnostics: Codable, Equatable {
     var unknownBreakdownRecords = 0
     var unresolvedHistory: Bool? = nil
 
+    // Hints never change model identity, cost, receipts or the upload payload.
+    var modelHints: [String]?
+    mutating func noteHints(_ incoming: [String]) {
+        guard !incoming.isEmpty else { return }
+        var labels = Set(modelHints ?? [])
+        for label in incoming where labels.count < 12 && label != "unknown" && label != UsageModelPrivacy.redacted {
+            labels.insert(label)
+        }
+        if !labels.isEmpty { modelHints = labels.sorted() }
+    }
+
     mutating func add(_ other: CodexCollectionDiagnostics) {
+        noteHints(other.modelHints ?? [])
         if other.unresolvedHistory == true { unresolvedHistory = true }
         rawRecords += other.rawRecords
         exactRecords += other.exactRecords
@@ -8809,7 +8804,7 @@ private struct DailyAtomicAccumulator {
             return
         }
         usage.add(counts)
-        guard !missingTime, DeepSeekPeak.models.contains(model.lowercased()) else { return }
+        guard counts.totalTokens > 0, !missingTime, DeepSeekPeak.models.contains(model.lowercased()) else { return }
         guard let expensive = DeepSeekPeak.isPeak(day: day, hour: hour) else {
             peak = nil
             missingTime = true

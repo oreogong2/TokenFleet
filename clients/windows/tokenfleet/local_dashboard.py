@@ -20,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from .client import TokenFleetClient
+from .client import AllRejected, TokenFleetClient
+from .source_upgrade import OperationBusy, operation_lock
 from .collectors import experimental_scan_paths, import_cursor_csv, remove_cursor_import
 from .constants import ACCOUNTING_TIMEZONE, DEFAULT_HISTORY_DAYS, LOCAL_DASHBOARD_HOST, LOCAL_DASHBOARD_PORT
 from .credential import CredentialStore
@@ -34,8 +35,12 @@ ACTION_TOKEN_HEADER = "X-TokenFleet-Token"
 HEALTH_CHALLENGE_HEADER = "X-TokenFleet-Health-Challenge"
 _ACTION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _RANK_CACHE_LOCK = threading.Lock()
-_SYNC_LOCK = threading.Lock()
-_UPGRADE_LOCK = threading.Lock()
+_ACTION_LOCK = threading.Lock()
+_upgrade_process: subprocess.Popen | None = None
+
+
+def _upgrading() -> bool:
+    return _upgrade_process is not None and _upgrade_process.poll() is None
 
 
 def dashboard_url(action_token: str | None = None) -> str:
@@ -173,6 +178,8 @@ def dashboard_data(
             "pending": client.pending_count(collection.buckets) if isinstance(client, TokenFleetClient) and not identity_error else None,
             "sources": collection.diagnostics.source_status,
             "records": collection.diagnostics.exact_records,
+            "model_hints": sorted(collection.diagnostics.model_hints),
+            "connected": paths.credential.is_file() and not identity_error,
             "mode": schedule_mode(Path(__file__).resolve().parent.parent / "tokenfleet_cli.py"),
             "last_success_at": state.last_sync_at,
             "last_attempt_at": state.last_sync_attempt_at,
@@ -325,6 +332,7 @@ def dashboard_handler_class(
                 self.send_error(404)
 
         def do_POST(self) -> None:  # noqa: N802
+            global _upgrade_process
             if not self._valid_host():
                 self._send_json(421, {"error": "本机页面 Host 无效"})
                 return
@@ -343,10 +351,13 @@ def dashboard_handler_class(
                 if not 2 <= length <= 256:
                     self._send_json(400, {"error":"版本请求无效"})
                     return
-                if not _UPGRADE_LOCK.acquire(blocking=False):
+                if not _ACTION_LOCK.acquire(blocking=False):
                     self._send_json(409, {"error":"正在核对版本"})
                     return
                 try:
+                    if _upgrading():
+                        self._send_json(409, {"error":"已有升级在运行，请稍候"})
+                        return
                     request = json.loads(self.rfile.read(length))
                     client = client_factory(paths)
                     release = client.source_release()
@@ -355,19 +366,25 @@ def dashboard_handler_class(
                         return
                     expected = {"version": release["version"], "commit": release["commit"]}
                     if (request != expected or not release["available"] or os.name != "nt"
-                            or not paths.install_marker.is_file() or _SYNC_LOCK.locked()):
+                            or not paths.install_marker.is_file()):
                         self._send_json(409, {"error":"请重新核对版本，等待同步结束"})
                         return
                     helper = Path(__file__).resolve().with_name("source_upgrade.py")
-                    subprocess.Popen([sys.executable, "-I", "-B", str(helper), "--origin", client.community_origin,
+                    # The child obtains the cross-process lock before network or
+                    # install work. Keep the handle throughout the startup gap.
+                    with operation_lock(paths.data):
+                        pass
+                    _upgrade_process = subprocess.Popen([sys.executable, "-I", "-B", str(helper), "--origin", client.community_origin,
                                       "--version", release["version"], "--current", release["current"],
                                       "--commit", release["commit"]], cwd=paths.root,
                                      creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
                     self._send_json(202, {"started":True})
+                except OperationBusy:
+                    self._send_json(409, {"error":"正在同步或升级，请稍候"})
                 except (OSError, RuntimeError, ValueError):
                     self._send_json(503, {"error":"版本检查暂不可用，请稍后重试"})
                 finally:
-                    _UPGRADE_LOCK.release()
+                    _ACTION_LOCK.release()
                 return
             if self.path in ("/api/personal", "/api/sync"):
                 if length != 2 or self.rfile.read(length) != b"{}":
@@ -379,16 +396,24 @@ def dashboard_handler_class(
                     except (RuntimeError, OSError):
                         self._send_json(503, {"error":"个人统计暂不可用，请检查设备连接与服务端版本"})
                     return
-                if not _SYNC_LOCK.acquire(blocking=False):
+                if not _ACTION_LOCK.acquire(blocking=False):
                     self._send_json(409, {"error":"正在同步，请稍候"})
                     return
                 try:
-                    result = client_factory(paths).sync()
-                    self._send_json(200, {"acknowledged":result.buckets})
+                    if _upgrading():
+                        self._send_json(409, {"error":"升级期间请稍后同步"})
+                        return
+                    with operation_lock(paths.data):
+                        result = client_factory(paths).sync()
+                    self._send_json(200, {"acknowledged":result.buckets, "omitted":result.omitted})
+                except OperationBusy:
+                    self._send_json(409, {"error":"正在同步或升级，请稍候"})
+                except AllRejected:
+                    self._send_json(422, {"error":"服务器没有确认任何记录，上次成功时间未更新"})
                 except (RuntimeError, OSError):
                     self._send_json(503, {"error":"未完成同步，请检查网络和设备连接"})
                 finally:
-                    _SYNC_LOCK.release()
+                    _ACTION_LOCK.release()
                 return
             if self.path == "/api/annual":
                 if length != 2 or self.rfile.read(length) != b"{}":
@@ -398,7 +423,7 @@ def dashboard_handler_class(
                     if not webbrowser.open(client_factory(paths).annual_url(), new=2):
                         raise RuntimeError()
                 except (OSError, RuntimeError, webbrowser.Error):
-                    self._send_json(400, {"error": "请先确认今天已上榜，或从公开榜点昵称查看年度报告"})
+                    self._send_json(400, {"error": "请检查设备连接、公开状态和年度记录，或从公开榜点昵称查看年度报告"})
                     return
                 self._send_json(200, {"opened": True})
                 return

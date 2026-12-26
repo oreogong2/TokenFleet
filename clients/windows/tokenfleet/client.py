@@ -84,6 +84,11 @@ class SyncSummary:
     unchanged: int
     ledger_version: int
     generated_at: str
+    omitted: int = 0
+
+
+class AllRejected(ProtocolError):
+    """The server did not acknowledge any submitted row."""
 
 
 class TokenFleetClient:
@@ -179,12 +184,15 @@ class TokenFleetClient:
                 f"同步失败（HTTP {status}），请检查连接状态" if status in (401, 403)
                 else "同步暂未成功，可运行 tokenfleet sync 重试"
             )
+            if isinstance(error, AllRejected):
+                state.last_sync_error = "本次上传全部被拒，尚未收到有效回执。"
             self.state_store.save(state)
             raise
         state = self.state_store.load()
         state.last_sync_attempt_at = summary.generated_at
-        state.last_sync_error = None
-        state.consecutive_sync_failures = 0
+        if summary.buckets:
+            state.last_sync_error = None
+            state.consecutive_sync_failures = 0
         self.state_store.save(state)
         return summary
 
@@ -206,12 +214,11 @@ class TokenFleetClient:
             buckets_to_upload.append(bucket)
         if not buckets_to_upload:
             state = self.state_store.load()
-            state.last_sync_at = generated
             state.last_bucket_count = 0
             state.last_uploaded_tokens = 0
             state.last_omitted_bucket_count = omitted_count
             self.state_store.save(state)
-            return SyncSummary(0, 0, 0, 0, 0, 0, generated)
+            return SyncSummary(0, 0, 0, 0, 0, 0, generated, omitted_count)
 
         totals = {"created": 0, "updated": 0, "unchanged": 0, "ledger_version": 0}
         accepted = []
@@ -265,6 +272,12 @@ class TokenFleetClient:
             )
 
         state = self.state_store.load()
+        if not acknowledged_count:
+            state.last_bucket_count = 0
+            state.last_uploaded_tokens = 0
+            state.last_omitted_bucket_count = omitted_count
+            self.state_store.save(state)
+            raise AllRejected("服务器未确认本轮的任何日汇总，请检查后重试")
         state.last_sync_at = generated
         state.last_bucket_count = acknowledged_count
         state.last_uploaded_tokens = acknowledged_tokens
@@ -283,7 +296,7 @@ class TokenFleetClient:
             updated=totals["updated"],
             unchanged=totals["unchanged"],
             ledger_version=totals["ledger_version"],
-            generated_at=generated,
+            generated_at=generated, omitted=omitted_count,
         )
 
     @staticmethod
@@ -351,7 +364,13 @@ class TokenFleetClient:
 
     def pending_count(self, buckets: list[dict[str, Any]]) -> int | None:
         state = self.state_store.load()
-        if not state.last_sync_at or state.reconnect_required:
+        if state.reconnect_required:
+            return None
+        eligible = [b for b in buckets if b["date"] >= (state.upload_not_before_date or "")
+                    and redact_model_path(b["model"]) != LOCAL_PATH_MODEL]
+        if not eligible:
+            return 0
+        if not state.last_sync_at:
             return None
         try:
             data = json.loads(self.state_store.path.with_name("sync-receipts.json").read_bytes())
@@ -360,8 +379,7 @@ class TokenFleetClient:
             accepted = set(data["accepted"])
         except (OSError, TypeError, ValueError):
             return None
-        return sum(self._receipt(state, b) not in accepted for b in buckets
-                   if b["date"] >= (state.upload_not_before_date or "") and redact_model_path(b["model"]) != LOCAL_PATH_MODEL)
+        return sum(self._receipt(state, b) not in accepted for b in eligible)
 
     def annual_url(self) -> str:
         credential = self._credential_for_pinned_origin()

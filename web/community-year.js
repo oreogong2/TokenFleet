@@ -41,7 +41,7 @@ export function yearReport(person, period, canShare, escape) {
     <div class="yr-heading"><h1>${data?.year || ""} 年度 AI 使用报告</h1><nav>
     ${[["last_year", "去年"], ["year", "今年"]].map(([key, name]) =>
       `<a href="${link}?period=${key}" ${period === key ? 'aria-current="page"' : ""}>${name}</a>`).join("")}</nav></div>`;
-  const shell = body => `<main id="main-content" class="community-shell rank-view yr-page">${nav}${body}</main>`;
+  const shell = body => `<main id="main-content" class="community-shell rank-view yr-page">${nav}${body}<div class="community-toast" aria-live="polite"></div></main>`;
   if (!data) return shell('<p class="community-empty">年度明细暂时无法核对，请刷新后重试。</p>');
   if (!data.active) return shell(`<p class="community-empty">${escape(person.displayName)} 在 ${data.year} 年还没有已同步用量。</p>`);
   const peak = data.peak;

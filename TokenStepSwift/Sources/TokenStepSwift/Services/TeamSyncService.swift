@@ -566,6 +566,7 @@ actor TeamSyncService {
         if !force, !retryOffline, let nextAttemptAt = state.nextAttemptAt, nextAttemptAt > now {
             return state
         }
+        state.lastAttemptAt = now
 
         do {
             guard let deviceSecret = try credentialStore.loadDeviceSecret(
@@ -594,6 +595,13 @@ actor TeamSyncService {
             // deletion rather than a temporarily unavailable collector. Keep
             // all absent natural keys in the local ledger and never synthesize
             // a tombstone, including during force sync.
+            if pending.isEmpty {
+                // Nothing was acknowledged. Advance only the scheduler's check time.
+                try ensureOperation(operation)
+                try stateStore.save(state)
+                return state
+            }
+            var acknowledgedCount = 0
             let generatedAt = TeamSyncProtocol.generatedAt(now)
             for chunkStart in stride(
                 from: 0,
@@ -671,6 +679,8 @@ actor TeamSyncService {
                 // ledger. Healthy rows are committed only after a valid receipt.
                 guard let ingestResponse = acknowledged else { continue }
                 var committedState = state
+                committedState.lastSyncAt = now
+                acknowledgedCount += chunk.count
                 committedState.lastLedgerVersion = ingestResponse.ledgerVersion
                 for item in chunk {
                     committedState.syncedBucketHashes[item.bucket.naturalKey] = item.hash
@@ -680,8 +690,8 @@ actor TeamSyncService {
                 state = committedState
             }
 
+            guard acknowledgedCount > 0 else { throw TeamSyncProtocolError.allBucketsRejected }
             state.lastFailureWasOffline = nil
-            state.lastSyncAt = now
             state.lastError = nil
             state.failureCount = 0
             state.nextAttemptAt = nil
@@ -812,7 +822,7 @@ actor TeamSyncService {
 
     private func shouldRetry(_ error: TeamSyncProtocolError) -> Bool {
         switch error {
-        case .networkUnavailable, .credentialStoreTemporarilyUnavailable, .invalidIngestResponse, .clockSkew:
+        case .networkUnavailable, .credentialStoreTemporarilyUnavailable, .invalidIngestResponse, .allBucketsRejected, .clockSkew:
             return true
         case let .httpStatus(status):
             return status != 401 && status != 403

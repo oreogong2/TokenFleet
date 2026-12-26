@@ -39,6 +39,12 @@ private actor OfflineThenRecoveryHTTPClient: TeamSyncHTTPClient {
     }
 }
 
+private struct RejectEveryBucket: TeamSyncHTTPClient {
+    func send(_ request: URLRequest) async throws -> TeamSyncHTTPResponse {
+        TeamSyncHTTPResponse(data: Data(#"{"detail":[{"loc":["body","buckets",0]}]}"#.utf8), statusCode: 422)
+    }
+}
+
 private struct RankFixtureHTTPClient: TeamSyncHTTPClient {
     var status = 200
     var valid = true
@@ -242,6 +248,23 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         let before = try TeamSyncProtocol.contentHash(for: legacy)
         let after = try TeamSyncProtocol.contentHash(for: peakBucket)
         try expect(before != after, "peak counts omitted from receipt")
+        let later = restoredAt.addingTimeInterval(1800)
+        let nothing = try await service.synchronize(snapshot: snapshot, serverURL: recoveredState.serverURL, now: later)
+        try expect(nothing.lastSyncAt == restoredAt && nothing.lastAttemptAt == later, "no-op counted as upload")
+        let rejecting = TeamSyncService(httpClient: RejectEveryBucket(),
+            credentialStore: FixtureCredentialStore(values: ["fixture-server-device": "fixture-device-secret"]),
+            stateStore: stateStore, machineFingerprint: { String(repeating: "a", count: 64) })
+        do {
+            _ = try await rejecting.synchronize(snapshot: snapshot, serverURL: recoveredState.serverURL,
+                                                force: true, now: later)
+            throw FixtureFailure.failed("all rejected was reported as successful")
+        } catch let error as TeamSyncProtocolError {
+            try expect(error == .allBucketsRejected, "wrong rejection error")
+        }
+        let refused = try unwrap(stateStore.load(), "lost rejected state")
+        try expect(refused.lastSyncAt == restoredAt && refused.failureCount == 1 &&
+            refused.lastOmittedIncompleteBucketCount == 1 && refused.nextAttemptAt != nil,
+            "all rejected changed successful receipt or skipped retry")
         var prior = recoveredState
         var old = try unwrap(TeamSyncProtocol.dailyBuckets(snapshot: snapshot).first, "Missing bucket")
         old.model = "/Users/example/private/weights"

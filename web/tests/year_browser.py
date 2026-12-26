@@ -23,6 +23,7 @@ with sync_playwright() as browser:
         page.goto(base + "demo-1?share_grant=demo_community_share_grant_0123456789_abcdefghijklmnop", wait_until="networkidle")
         page.get_by_text("年度报告", exact=True).click()
         page.get_by_text("生成年度分享图", exact=True).wait_for()
+        assert page.locator(".yr-page .community-toast").count() == 1
         assert "share_grant" not in page.url
         for width in (1140, 390, 320):
             page.set_viewport_size({"width":width, "height":920})
@@ -58,6 +59,7 @@ with sync_playwright() as browser:
         # The Windows dashboard receives alphabetically serialized keys. Run its
         # real assets with the local page's inline-style restrictions.
         windows = Path(__file__).resolve().parents[2] / "clients" / "windows" / "web"
+        sync_attempts = []
         def respond(route):
             path = route.request.url.split("/")[3]
             if path in ("index.html","app.js","styles.css"):
@@ -73,13 +75,21 @@ with sync_playwright() as browser:
                                 "current":name=="Windows 1","last_upload":"2026-12-25T16:00:00Z"} for name in ("Windows 1","Mac 1")],
                     "months":[{"month":i+1,"current":"25000","previous":"7500"} for i in range(12)]})
             elif route.request.url.endswith("/api/sync"):
-                route.fulfill(json={"acknowledged":4})
+                sync_attempts.append(True)
+                if len(sync_attempts) == 1:
+                    route.fulfill(json={"acknowledged":4})
+                elif len(sync_attempts) == 2:
+                    route.fulfill(json={"acknowledged":2,"omitted":1})
+                elif len(sync_attempts) == 3:
+                    route.fulfill(status=422,json={"error":"本轮全部拒收"})
+                else:
+                    route.fulfill(json={"acknowledged":0})
             elif route.request.url.endswith("/api/local"):
                 values = {name:100 for name in "ABCDEFGH"}
                 values["ZCode"] = 1_000_000
                 route.fulfill(json={"today":{"total_tokens":0}, "week":{"total_tokens":1_000_800,
                     "tools":values,"models":values},"experimental":{"enabled":False,"sources":{},"scan_paths":{}},
-                    "cursor":{"imported":False}, "sync":{"mode":"login","pending":4,"records":{"Codex":15,"Claude Code":22}}, "privacy":"demo"})
+                    "cursor":{"imported":False}, "sync":{"mode":"login","connected":True,"pending":4,"records":{"Codex":15,"Claude Code":22}}, "privacy":"demo"})
             else:
                 route.fulfill(json={})
         page.route("http://windows.test/**", respond)
@@ -100,6 +110,9 @@ with sync_playwright() as browser:
         page.locator("#sync-now").click()
         page.get_by_text("已确认 4 条日汇总",exact=True).wait_for()
         assert page.locator("#personal-content").inner_text() == ""
+        for expected in ["已确认 2 条日汇总，跳过 1 条", "本轮全部拒收", "本轮没有可上传的日汇总"]:
+            page.locator("#sync-now").click()
+            page.get_by_text(expected, exact=True).wait_for()
         assert not errors, errors
         print("Annual report, viewer boundary, mobile layout and PNG verified")
     finally:

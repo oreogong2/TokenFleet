@@ -74,12 +74,15 @@ async function load() {
     showRank({rank_error: "正在读取名次…"});
     void loadRank(current);
   }
-  $("#sync-success").textContent = data.sync?.last_success_at ? `上次成功：${data.sync.last_success_at}` : "尚未成功同步";
   const mode = {task: "计划任务 · 每 6 小时同步", login: "登录启动 · 每 6 小时同步，失败自动重试", manual: "未启用自动同步，可手动运行 tokenfleet sync"};
   $("#sync-error").textContent = [mode[data.sync?.mode] || "自动同步状态待确认", data.sync?.last_error].filter(Boolean).join(" · ");
   const skipped = Object.values(data.sync?.skipped_records || {}).reduce((sum, value) => sum + value, 0);
   $("#sync-skipped").textContent = [skipped ? `本轮跳过 ${skipped} 条无法确认完整用量的记录，正常记录仍计入` : "", data.sync?.omitted_buckets ? `上次同步有 ${data.sync.omitted_buckets} 项用量只保留在本机（模型名是文件路径或服务器拒收）` : ""].filter(Boolean).join("；");
   showHealth(data.sync || {});
+  if (data.sync?.connected && !checkedAutomatically) {
+    checkedAutomatically = true;
+    void checkVersion();
+  }
   bars($("#tools"), data.week.tools);
   bars($("#models"), data.week.models);
   $("#experimental").checked = data.experimental.enabled;
@@ -169,7 +172,8 @@ $("#cursor-delete").addEventListener("click", () => run(deleteCursor));
 function showHealth(sync) {
   const value = sync.pending;
   $("#pending").textContent = Number.isInteger(value) ? "待上传日汇总 " + value + " 条" : "暂无可比对的同步回执";
-  const labels = {ok:"已计入", incomplete_history_base:"历史不完整", unreadable_db:"无法读取",
+  const labels = {missing:"未发现数据源", missing_db:"未发现数据库", missing_import:"尚未导入",
+    disabled:"已关闭", unreadable:"无法读取", missing_table:"数据表待适配", ok:"已计入", incomplete_history_base:"历史不完整", unreadable_db:"无法读取",
     schema_mismatch:"格式待适配", missing_valid_rows:"暂无有效用量", discovered_no_usage:"暂无有效用量"};
   const fragment = document.createDocumentFragment();
   for (const [name,n] of Object.entries(sync.records || {})) {
@@ -180,10 +184,21 @@ function showHealth(sync) {
     const item = document.createElement("span");
     const text = labels[status] || status || (n ? "已计入" : "暂无记录");
     item.textContent = name + " · " + text + (n ? " " + n + " 条" : "") + (skipped ? " · 跳过 " + skipped : "");
-    if (!n || skipped || (status && status !== "ok")) item.className = "attention";
+    if (!n && !skipped && [undefined,"disabled","missing_db","missing","missing_import"].includes(status)) {
+      item.className = "inactive";
+    } else if (!n || skipped || (status && status !== "ok")) item.className = "attention";
     fragment.append(item);
   }
+  if (sync.model_hints?.length) {
+    const hint = document.createElement("span");
+    hint.className = "inactive";
+    hint.textContent = "未确认型号 · 仅本机提示 " + sync.model_hints.join("、");
+    fragment.append(hint);
+  }
   $("#health-sources").replaceChildren(fragment);
+  const showTime = stamp => new Date(stamp).toLocaleString("zh-CN");
+  $("#sync-success").textContent = [sync.last_attempt_at ? "最近尝试 " + showTime(sync.last_attempt_at) : "暂无尝试",
+    sync.last_success_at ? "上次确认 " + showTime(sync.last_success_at) : "尚无服务器确认"].join(" · ");
 }
 
 async function privateAction(name) {
@@ -255,13 +270,19 @@ $("#sync-now").addEventListener("click", async () => {
   button.disabled = true;
   clearPersonal();
   button.textContent = "同步中…";
+  $("#sync-message").textContent = "";
   try {
     const result = await privateAction("sync");
     await load();
-    $("#status").textContent = "已确认 " + result.acknowledged + " 条日汇总";
-  } catch (e) { $("#status").textContent = e.message; }
+    const note = result.acknowledged ? "已确认 " + result.acknowledged + " 条日汇总" : "本轮没有可上传的日汇总";
+    $("#sync-message").textContent = note + (result.omitted ? "，跳过 " + result.omitted + " 条" : "");
+  } catch (e) {
+    try { await load(); } catch (_) {}
+    $("#sync-message").textContent = e.message;
+  }
   finally { button.disabled = false; button.textContent = "立即同步"; }
 });
+let checkedAutomatically = false;
 load().catch((error) => { $("#status").textContent = error.message; });
 
 let sourceVersion;
@@ -291,4 +312,3 @@ $("#upgrade").addEventListener("click",async () => {
     $("#version").textContent = "升级助手已启动。请在新页面检查版本。";
   } catch (error) { $("#version").textContent = error.message; $("#upgrade").disabled = false; }
 });
-checkVersion();

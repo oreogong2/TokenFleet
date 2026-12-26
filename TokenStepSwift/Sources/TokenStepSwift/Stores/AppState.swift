@@ -1414,8 +1414,8 @@ final class AppState: ObservableObject {
             interval = max(1, nextAttemptAt.timeIntervalSince(now))
         } else if !hasUsageSnapshot || !credentialStorageAvailable {
             interval = 60
-        } else if let lastSyncAt = state.lastSyncAt {
-            interval = max(10, (15 * 60) - now.timeIntervalSince(lastSyncAt))
+        } else if let checkedAt = state.lastAttemptAt ?? state.lastSyncAt {
+            interval = max(10, (15 * 60) - now.timeIntervalSince(checkedAt))
         } else {
             interval = 10
         }

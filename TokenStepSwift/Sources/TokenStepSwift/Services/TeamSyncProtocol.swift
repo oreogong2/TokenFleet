@@ -751,6 +751,7 @@ enum TeamSyncProtocolError: LocalizedError, Equatable {
     case communityServerUnavailable
     case enrollmentTokenRequired
     case invalidEnrollmentResponse
+    case allBucketsRejected
     case invalidIngestResponse
     case invalidCommunityRankResponse
     case invalidCommunityShareGrantResponse
@@ -782,6 +783,8 @@ enum TeamSyncProtocolError: LocalizedError, Equatable {
             return L("请输入一次性注册码。")
         case .invalidEnrollmentResponse:
             return L("社群榜服务器返回了无效的注册信息。")
+        case .allBucketsRejected:
+            return L("本次上传全部被拒，尚未收到有效回执。")
         case .invalidIngestResponse:
             return L("社群榜服务器未确认完整接收本次日汇总，稍后会自动重试。")
         case .invalidCommunityRankResponse:
@@ -1296,6 +1299,16 @@ enum TeamSyncProtocol {
               bucket.completeness == TeamSyncProtocolConfiguration.exactCompleteness
         else {
             throw TeamSyncProtocolError.invalidBucket
+        }
+        if let peak = bucket.deepseekPeak {
+            guard DeepSeekPeak.models.contains(bucket.model.lowercased()),
+                  bucket.timezone == "Asia/Shanghai",
+                  let workday = DeepSeekPeak.isPeak(day: bucket.date, hour: 10),
+                  peak.input >= 0, peak.input <= bucket.inputTokens,
+                  peak.output >= 0, peak.output <= bucket.outputTokens,
+                  peak.read >= 0, peak.read <= bucket.cacheReadTokens,
+                  workday || (peak.input == 0 && peak.output == 0 && peak.read == 0)
+            else { throw TeamSyncProtocolError.invalidBucket }
         }
         let counts = [
             bucket.inputTokens,

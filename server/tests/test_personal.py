@@ -51,3 +51,21 @@ def test_prior_day_member_can_share_annual_but_empty_member_cannot(harness):
     body = {"grant":grant.json()["grant"]}
     assert harness.client.post(path,json=body).json() == {"public_id":member["participant"]["public_id"]}
     assert harness.client.post(path,json=body).status_code == 403
+
+def test_zero_corrections_do_not_consume_personal_summary_limit(harness):
+    from dataclasses import replace
+
+    device = harness.enroll(admin_name="a_admin", user_name="a_member")
+    empty = _bucket(harness, input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0)
+    report = harness.usage_payload(buckets=[
+        dict(empty, model="zero-a"), dict(empty, model="zero-b"),
+        dict(empty, model="positive", input_tokens=100)
+    ])
+    assert harness.signed_post(device, report).status_code == 200
+    harness.app.state.settings = replace(harness.app.state.settings, public_max_scan_rows=1)
+    result = harness.signed_get(device, URL)
+    assert result.status_code == 200
+    assert result.json()["year"] == "100"
+    extra = harness.usage_payload(buckets=[dict(empty, model="another", input_tokens=10)])
+    assert harness.signed_post(device, extra).status_code == 200
+    assert harness.signed_get(device, URL).status_code == 422
