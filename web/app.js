@@ -13,8 +13,8 @@ import {
   saveApiKey,
 } from "./api.js";
 import { demoApi } from "./demo-data.js";
-import { parseCommunityRoute } from "./community-contract.js?v=rank-365-1";
-import { mountCommunityApp } from "./community-app.js?v=rank-365-1";
+import { parseCommunityRoute } from "./community-contract.js?v=beta19";
+import { mountCommunityApp } from "./community-app.js?v=beta19";
 import {
   aggregateTokenRows,
   adaptUsageDashboard,
@@ -28,7 +28,7 @@ import {
   personDetail,
   tokenRatio,
   toTokenBigInt,
-} from "./server-adapter.js?v=rank-365-1";
+} from "./server-adapter.js?v=beta19";
 
 const app = document.querySelector("#app");
 const params = new URLSearchParams(location.search);

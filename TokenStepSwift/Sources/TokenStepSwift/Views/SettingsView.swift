@@ -240,6 +240,17 @@ private struct SettingsPricingSummaryCard: View {
 }
 
 private struct SettingsCollectorStatusCard: View {
+    private var ccSwitchStatus: String {
+        switch appState.snapshot.sources["CC Switch Proxy"]?.status {
+        case "ok": return L("已计入")
+        case "missing_db": return L("未发现")
+        case "schema_missing_data_source": return L("缺来源标记，请升级")
+        case "missing_valid_rows": return L("暂无有效记录")
+        case nil: return L("等待刷新")
+        default: return L("未计入，请检查")
+        }
+    }
+
     @EnvironmentObject private var appState: AppState
 
     var body: some View {
@@ -247,7 +258,8 @@ private struct SettingsCollectorStatusCard: View {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 7) {
                 SettingsCollectorItem(name: "Codex", detail: L("本地可靠字段"), status: L("正式"), tint: .tokenGreenDark)
                 SettingsCollectorItem(name: "Claude Code", detail: L("本地可靠字段"), status: L("正式"), tint: .tokenGreenDark)
-                SettingsCollectorItem(name: "CC Switch", detail: L("只接收 proxy 真用量行"), status: L("实验性"), tint: .orange)
+                SettingsCollectorItem(name: "CC Switch", detail: L("只接收 proxy 真用量行"),
+                    status: ccSwitchStatus, tint: appState.snapshot.sources["CC Switch Proxy"]?.status == "ok" ? .tokenGreenDark : .orange)
                 SettingsCollectorItem(
                     name: L("上次刷新"),
                     detail: TokenStepFormat.generatedTime(appState.snapshot.generatedAt),

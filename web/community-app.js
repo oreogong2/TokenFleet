@@ -1,5 +1,7 @@
-import { priceLookup, publicRateRows, renderRateTable } from "./community-prices.js?v=rank-365-1";
-import { createCommunityApiClient } from "./community-api.js?v=rank-365-1";
+import { setupInstall } from "./community-install.js?v=beta19-2";
+import { isYear, yearPoster, yearReport } from "./community-year.js?v=beta19";
+import { priceLookup, publicRateRows, renderRateTable } from "./community-prices.js?v=beta19";
+import { createCommunityApiClient } from "./community-api.js?v=beta19";
 import {
   PUBLIC_DISTRIBUTION_LIMIT,
   PUBLIC_METRICS,
@@ -12,15 +14,15 @@ import {
   normalizePublicMemberDetail,
   publicMetricValue,
   sanitizePublicFilters,
-} from "./community-contract.js?v=rank-365-1";
+} from "./community-contract.js?v=beta19";
 import {
   SUPPORTED_TOOL_CATALOG,
   communityCapabilitiesState,
   loadCommunityCapabilities,
-} from "./community-capabilities.js?v=rank-365-1";
-import { createCommunityDemoApi } from "./community-demo-data.js?v=rank-365-1";
-import { buildCommunityPosterModel, createCommunityPosterArtifact } from "./community-poster.js?v=rank-365-1";
-import { formatMicrounitAmount, formatTokenCount, toTokenBigInt, tokenRatio } from "./server-adapter.js?v=rank-365-1";
+} from "./community-capabilities.js?v=beta19";
+import { createCommunityDemoApi } from "./community-demo-data.js?v=beta19";
+import { buildCommunityPosterModel, createCommunityPosterArtifact } from "./community-poster.js?v=beta19";
+import { formatMicrounitAmount, formatTokenCount, toTokenBigInt, tokenRatio } from "./server-adapter.js?v=beta19";
 
 const COMMUNITY_SHARE_GRANT = /^[A-Za-z0-9_-]{43,128}$/;
 const COMMUNITY_PUBLIC_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -464,14 +466,17 @@ export function publicTrend(items, metric, parentCost = {}) {
 }
 
 function renderProfile({ person, leaderboard, filters, canonicalUrl, capabilityState, viewerPublicId = "" }) {
+  if (isYear(filters.period)) {
+    return yearReport(person, filters.period, Boolean(canonicalUrl && viewerPublicId === person.publicId), escapeHTML);
+  }
   const ownShare = viewerPublicId === person.publicId
     ? ownRankingShareButton({ viewerPublicId, enabled: Boolean(canonicalUrl) })
     : "";
-  return `<main id="main-content" class="community-shell rank-view rank-profile"><header class="community-header"><a class="community-brand" href="#/rank"><span>TF</span><strong>TokenFleet</strong></a><nav aria-label="公开页面导航"><a href="${localHref({ filters })}">返回社群榜</a><a class="community-install-link" href="/install">安装与参与</a></nav></header><section class="community-profile-hero"><span class="community-profile-rank">${person.rank ? `#${person.rank}` : "未上榜"}</span><div><h1 title="${escapeHTML(person.displayName)}">${escapeHTML(person.displayName)}</h1><p>${escapeHTML(periodLabel(filters.period))} · ${escapeHTML(metricLabel(filters.metric))}</p></div><div><strong>${escapeHTML(metricDisplay(person, filters.metric))}</strong><span>${escapeHTML(metricLabel(filters.metric))}</span></div>${ownShare}</section>${filterForm(filters, { kind: "profile", publicId: person.publicId }, { tools: leaderboard.availableTools, models: leaderboard.availableModels })}<div class="rank-options">${priceLookup(filters.model, escapeHTML)}${capabilityDirectory({ capabilityState, leaderboard, filters, route: { kind: "profile", publicId: person.publicId } })}</div>${timezoneNotice(person)}<section class="community-total-panel"><div class="community-total-title"><span class="panel-kicker">TOKEN COMPOSITION</span><h2>四类 Token 构成</h2></div>${totalsCells(person)}<dl class="community-extra-totals"><div><dt>不含缓存</dt><dd title="${escapeHTML(formatTokens(person.normTokens, false))}">${escapeHTML(formatTokens(person.normTokens))}</dd></div><div><dt>含缓存合计</dt><dd title="${escapeHTML(formatTokens(person.totalTokens, false))}">${escapeHTML(formatTokens(person.totalTokens))}</dd></div><div><dt>API 等价估算</dt><dd>${escapeHTML(formatPublicCost(person.cost))}</dd></div></dl></section><section class="community-detail-grid"><article><div class="community-board-head"><div><span class="panel-kicker">BY TOOL</span><h2>工具分布</h2></div></div>${breakdownList(person.tools, filters.metric, person.cost, person.toolDistributionTotal)}</article><article><div class="community-board-head"><div><span class="panel-kicker">BY MODEL</span><h2>模型分布</h2></div></div>${breakdownList(person.models, filters.metric, person.cost, person.modelDistributionTotal)}</article><article class="wide"><div class="community-board-head"><div><span class="panel-kicker">DAILY TREND</span><h2>日趋势</h2><small>${person.dailyTrend.length} 个有记录的日期${filters.period === "all" && person.dailyTrend.length === 100 ? "，仅显示最近 100 个" : ""}</small></div></div>${publicTrend(person.dailyTrend, filters.metric, person.cost)}</article></section>${person.rank && person.rank > 100 ? '<p class="community-rank-note">该参赛者当前在榜单接口 Top 100 之外；分享图会单独附上其公开位置。</p>' : ""}${privacyNotice()}<footer class="community-footer">TokenFleet · 只记数量，不看内容</footer><div class="community-toast" aria-live="polite"></div></main>`;
+  return `<main id="main-content" class="community-shell rank-view rank-profile"><header class="community-header"><a class="community-brand" href="#/rank"><span>TF</span><strong>TokenFleet</strong></a><nav aria-label="公开页面导航"><a class="yr-entry" href="${localHref({kind:"profile", publicId:person.publicId, filters:{period:"year"}})}">年度报告</a><a href="${localHref({ filters })}">返回社群榜</a><a class="community-install-link" href="/install">安装与参与</a></nav></header><section class="community-profile-hero"><span class="community-profile-rank">${person.rank ? `#${person.rank}` : "未上榜"}</span><div><h1 title="${escapeHTML(person.displayName)}">${escapeHTML(person.displayName)}</h1><p>${escapeHTML(periodLabel(filters.period))} · ${escapeHTML(metricLabel(filters.metric))}</p></div><div><strong>${escapeHTML(metricDisplay(person, filters.metric))}</strong><span>${escapeHTML(metricLabel(filters.metric))}</span></div>${ownShare}</section>${filterForm(filters, { kind: "profile", publicId: person.publicId }, { tools: leaderboard.availableTools, models: leaderboard.availableModels })}<div class="rank-options">${priceLookup(filters.model, escapeHTML)}${capabilityDirectory({ capabilityState, leaderboard, filters, route: { kind: "profile", publicId: person.publicId } })}</div>${timezoneNotice(person)}<section class="community-total-panel"><div class="community-total-title"><span class="panel-kicker">TOKEN COMPOSITION</span><h2>四类 Token 构成</h2></div>${totalsCells(person)}<dl class="community-extra-totals"><div><dt>不含缓存</dt><dd title="${escapeHTML(formatTokens(person.normTokens, false))}">${escapeHTML(formatTokens(person.normTokens))}</dd></div><div><dt>含缓存合计</dt><dd title="${escapeHTML(formatTokens(person.totalTokens, false))}">${escapeHTML(formatTokens(person.totalTokens))}</dd></div><div><dt>API 等价估算</dt><dd>${escapeHTML(formatPublicCost(person.cost))}</dd></div></dl></section><section class="community-detail-grid"><article><div class="community-board-head"><div><span class="panel-kicker">BY TOOL</span><h2>工具分布</h2></div></div>${breakdownList(person.tools, filters.metric, person.cost, person.toolDistributionTotal)}</article><article><div class="community-board-head"><div><span class="panel-kicker">BY MODEL</span><h2>模型分布</h2></div></div>${breakdownList(person.models, filters.metric, person.cost, person.modelDistributionTotal)}</article><article class="wide"><div class="community-board-head"><div><span class="panel-kicker">DAILY TREND</span><h2>日趋势</h2><small>${person.dailyTrend.length} 个有记录的日期${filters.period === "all" && person.dailyTrend.length === 100 ? "，仅显示最近 100 个" : ""}</small></div></div>${publicTrend(person.dailyTrend, filters.metric, person.cost)}</article></section>${person.rank && person.rank > 100 ? '<p class="community-rank-note">该参赛者当前在榜单接口 Top 100 之外；分享图会单独附上其公开位置。</p>' : ""}${privacyNotice()}<footer class="community-footer">TokenFleet · 只记数量，不看内容</footer><div class="community-toast" aria-live="polite"></div></main>`;
 }
 
 function renderInstall() {
-  return `<main id="main-content" class="community-shell install-shell"><header class="community-header"><a class="community-brand" href="#/rank" aria-label="TokenFleet 社群榜首页"><span>TF</span><strong>TokenFleet</strong><small>COMMUNITY LEDGER</small></a><nav aria-label="公开页面导航"><a href="/rank">社群榜</a><a class="community-install-link" href="/install" aria-current="page">安装与参与</a><a href="#install-privacy">隐私说明</a></nav></header><section class="install-hero"><span class="panel-kicker">INSTALL / INVITE-ONLY BETA</span><h1>安装只是第一步，<br>领取邀请码才算加入。</h1><p>TokenFleet 当前 beta 仍采用邀请制。如果管理员已经把批次登记链接发给你，安装后在要统计的那台电脑上打开链接、登记昵称领取设备码即可；还没有链接，再扫码联系管理员领取。</p><div class="install-hero-actions"><a class="primary-button" href="#install-contact">没有链接？扫码联系管理员</a><a class="secondary-button" href="/rank">先看看社群榜</a></div><aside><strong>请记住</strong><span>只下载安装不会自动加入，也不会自动获得排行榜权限。<code>https://token.ipwriter.com</code> 只用于客户端安装参数，不是成员网页入口，请勿把裸域名当作登录页；浏览器请使用 <code>/install</code>、<code>/rank</code> 或收到的完整批次邀请链接。</span></aside></section><section class="install-steps" aria-labelledby="install-steps-title"><div class="install-section-head"><span class="panel-kicker">HOW TO JOIN</span><h2 id="install-steps-title">按这三步完成加入</h2></div><ol><li><span>01</span><div><strong>安装经过复核的固定版本</strong><p>根据管理员发送的正式 tag / commit 和安装说明操作；Mac 支持 Apple Silicon 与 Intel，Windows 使用对应说明。不使用来历不明的旧安装包。</p></div></li><li><span>02</span><div><strong>打开“社群同步”</strong><p>安装后打开 TokenFleet，在设置中找到“社群同步”。此时还没有邀请码属于正常情况，先不要重复注册昵称。</p></div></li><li><span>03</span><div><strong>打开批次链接，登记昵称领设备码</strong><p>在要统计的那台电脑上打开管理员发的批次登记链接（不要用手机），登记唯一昵称后会得到当前设备专用、短期、单次使用的设备码。还没有链接就扫码添加微信（备注“TokenFleet”）向管理员领取。</p></div></li></ol></section><section class="install-contact" id="install-contact" aria-labelledby="install-contact-title"><div class="install-qr-frame"><img src="./tokenfleet-contact-wechat-qr.jpg" alt="扫码添加微信领取邀请码二维码"></div><div class="install-contact-copy"><span class="panel-kicker">NO LINK YET / CONTACT</span><h2 id="install-contact-title">还没有批次链接？扫码联系管理员</h2><p>已经拿到管理员发的批次登记链接就不需要扫码，直接在要统计的那台电脑上打开链接即可。没有链接时添加好友并备注“TokenFleet”，收到批次登记链接后使用唯一昵称登记并立即保存设备码，再回到 TokenFleet 客户端完成连接。</p><div class="install-contact-warning"><strong>没有批次链接和设备码，安装后仍无法加入社群。</strong><span>二维码只用于联系，不包含设备码，也不会直接授予社群权限。</span></div><ul><li>添加好友时备注：TokenFleet</li><li>领取批次登记链接与专属设备码</li><li>只把设备码粘贴进正式 TokenFleet 客户端</li></ul></div></section><aside class="install-privacy" id="install-privacy"><div><span class="panel-kicker">PRIVACY BOUNDARY</span><h2>公开的是聚合用量，不是工作内容</h2></div><p>不上传提示词、回复、代码、文件、项目路径、邮箱、设备名称、序列号或硬件配置。除日期×工具×模型的 Token 聚合外，社群同步还会发送随机设备 ID、平台、App／采集器版本、时区和统计完整性等最小元数据；beta.14 起还包含用于识别换机的机器标识摘要，原始标识不上传，摘要不公开。公开参与由管理员控制；邀请码只用于绑定当前设备，原始码不会在后台再次展示。</p></aside><footer class="community-footer">TokenFleet · 让自己 AI Native 化，Learn in Public.</footer></main>`;
+  return `<main id="main-content" class="community-shell install-shell"><header class="community-header"><a class="community-brand" href="#/rank" aria-label="TokenFleet 社群榜首页"><span>TF</span><strong>TokenFleet</strong><small>COMMUNITY LEDGER</small></a><nav aria-label="公开页面导航"><a href="/rank">社群榜</a><a class="community-install-link" href="/install" aria-current="page">安装与参与</a><a href="#install-privacy">隐私说明</a></nav></header><section class="install-hero"><span class="panel-kicker">INSTALL / INVITE-ONLY BETA</span><h1>安装只是第一步，<br>领取邀请码才算加入。</h1><p>TokenFleet 当前 beta 仍采用邀请制。如果管理员已经把批次登记链接发给你，安装后在要统计的那台电脑上打开链接、登记昵称领取设备码即可；还没有链接，再扫码联系管理员领取。</p><div class="install-hero-actions"><a class="primary-button" href="#install-contact">没有链接？扫码联系管理员</a><a class="secondary-button" href="/rank">先看看社群榜</a></div><aside><strong>请记住</strong><span>只下载安装不会自动加入，也不会自动获得排行榜权限。<code>https://token.ipwriter.com</code> 只用于客户端安装参数，不是成员网页入口，请勿把裸域名当作登录页；浏览器请使用 <code>/install</code>、<code>/rank</code> 或收到的完整批次邀请链接。</span></aside></section><section hidden class="source-setup"><h2>安装 TokenFleet</h2><div><button type="button" data-platform="mac">Mac</button><button type="button" data-platform="windows">Windows</button></div><p data-requirements></p><p>对照<a target="_blank" rel="noopener noreferrer" href="#">官方发布页</a>核对下方完整提交号后，再复制命令。升级前先退出旧版。保留原有连接，无需重新领码。</p><div class="setup-id"><code data-version></code><button class="primary-button" data-copy>复制安装命令</button></div><details><summary>查看完整命令</summary><pre></pre></details></section><section class="install-steps" aria-labelledby="install-steps-title"><div class="install-section-head"><span class="panel-kicker">HOW TO JOIN</span><h2 id="install-steps-title">按这三步完成加入</h2></div><ol><li><span>01</span><div><strong>安装经过复核的固定版本</strong><p>根据管理员发送的正式 tag / commit 和安装说明操作；Mac 支持 Apple Silicon 与 Intel，Windows 使用对应说明。不使用来历不明的旧安装包。</p></div></li><li><span>02</span><div><strong>打开“社群同步”</strong><p>安装后打开 TokenFleet，在设置中找到“社群同步”。此时还没有邀请码属于正常情况，先不要重复注册昵称。</p></div></li><li><span>03</span><div><strong>打开批次链接，登记昵称领设备码</strong><p>在要统计的那台电脑上打开管理员发的批次登记链接（不要用手机），登记唯一昵称后会得到当前设备专用、短期、单次使用的设备码。还没有链接就扫码添加微信（备注“TokenFleet”）向管理员领取。</p></div></li></ol></section><section class="install-contact" id="install-contact" aria-labelledby="install-contact-title"><div class="install-qr-frame"><img src="./tokenfleet-contact-wechat-qr.jpg" alt="扫码添加微信领取邀请码二维码"></div><div class="install-contact-copy"><span class="panel-kicker">NO LINK YET / CONTACT</span><h2 id="install-contact-title">还没有批次链接？扫码联系管理员</h2><p>已经拿到管理员发的批次登记链接就不需要扫码，直接在要统计的那台电脑上打开链接即可。没有链接时添加好友并备注“TokenFleet”，收到批次登记链接后使用唯一昵称登记并立即保存设备码，再回到 TokenFleet 客户端完成连接。</p><div class="install-contact-warning"><strong>没有批次链接和设备码，安装后仍无法加入社群。</strong><span>二维码只用于联系，不包含设备码，也不会直接授予社群权限。</span></div><ul><li>添加好友时备注：TokenFleet</li><li>领取批次登记链接与专属设备码</li><li>只把设备码粘贴进正式 TokenFleet 客户端</li></ul></div></section><aside class="install-privacy" id="install-privacy"><div><span class="panel-kicker">PRIVACY BOUNDARY</span><h2>公开的是聚合用量，不是工作内容</h2></div><p>不上传提示词、回复、代码、文件、项目路径、邮箱、设备名称、序列号或硬件配置。除日期×工具×模型的 Token 聚合外，社群同步还会发送随机设备 ID、平台、App／采集器版本、时区和统计完整性，以及 DeepSeek 每日峰时用量小计（不含具体时间）等最小元数据；beta.14 起还包含用于识别换机的机器标识摘要，原始标识不上传，摘要不公开。公开参与由管理员控制；邀请码只用于绑定当前设备，原始码不会在后台再次展示。</p></aside><footer class="community-footer">TokenFleet · 让自己 AI Native 化，Learn in Public.</footer></main>`;
 }
 
 function renderJoin({ hasCode, demoMode = false }) {
@@ -494,6 +499,11 @@ function renderLoading(root) {
 }
 
 export function renderError(root, error, route, filters) {
+  if (error?.status === 422 && isYear(filters?.period)) {
+    const back = localHref({kind:"profile", publicId:route.publicId});
+    root.innerHTML = `<main id="main-content" class="community-shell"><section class="community-empty"><h2>本服务暂不支持年度报告</h2><a href="${escapeHTML(back)}">返回个人明细</a></section></main>`;
+    return;
+  }
   if (error?.status === 422 && filters?.period === "365d") {
     const shorter = localHref({ ...route, filters: { ...filters, period: "90d" } });
     root.innerHTML = `<main id="main-content" class="community-shell">${publicHeader({ title: "近 365 天的榜单暂不可用", description: "当前服务可能还不支持这个时间范围。切换到近 90 天会保留你的工具和模型筛选。" })}<section class="community-empty error"><a class="secondary-button" href="${escapeHTML(shorter)}">查看近 90 天</a><button class="secondary-button" type="button" data-community-action="retry">重试</button></section></main>`;
@@ -547,6 +557,10 @@ export function mountCommunityApp({
   let bridgeNotice = "";
   let initialShareGrantHandled = false;
   const filters = sanitizePublicFilters(route.filters || {});
+  if (isYear(filters.period)) {
+    if (route.kind !== "profile") filters.period = "today";
+    Object.assign(filters, { tool: "", model: "", metric: "tokens" });
+  }
   // Must happen before any rendering or public API request.  The raw bridge
   // never enters a component state, a link, a log, or a referrer.
   const initialShareGrant = takeCommunityShareGrant(locationRef, historyRef);
@@ -582,7 +596,7 @@ export function mountCommunityApp({
     posterBlob = null;
     posterPreviewReady = false;
   };
-  const showPosterPreview = ({ blob, canvas }) => {
+  const showPosterPreview = ({ blob, canvas, title }) => {
     closePoster();
     posterBlob = blob;
     posterObjectUrl = posterUrlApi.createObjectURL(blob);
@@ -591,7 +605,7 @@ export function mountCommunityApp({
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
     overlay.setAttribute("aria-labelledby", "community-poster-title");
-    const previewTitle = "Token 消耗排名";
+    const previewTitle = title || "Token 消耗排名";
     overlay.innerHTML = `<section><header><div><span>分享预览</span><h2 id="community-poster-title">${previewTitle}</h2></div><button type="button" data-community-action="close-poster" aria-label="关闭分享预览">×</button></header><div class="community-poster-preview-frame" aria-label="${previewTitle}图片预览"></div><footer><button class="primary-button" type="button" data-community-action="copy-poster">复制图片</button><button class="secondary-button" type="button" data-community-action="save-poster">保存图片</button><button class="secondary-button" type="button" data-community-action="close-poster">关闭</button><p>可直接粘贴到聊天工具；手机端也可长按图片保存或转发</p></footer></section>`;
     const previewFrame = overlay.querySelector(".community-poster-preview-frame");
     canvas.setAttribute("role", "img");
@@ -692,6 +706,8 @@ export function mountCommunityApp({
     if (route.kind === "install") {
       if (!active()) return;
       root.innerHTML = renderInstall();
+      const installPanel = root.querySelector(".source-setup");
+      if (installPanel) void setupInstall(installPanel, demoMode ? "https://community.example.invalid" : locationRef.origin, controller.signal);
       if (!active()) return;
       applyCommunityDemoBanner(root, demoMode, documentRef);
       root.querySelector("#main-content")?.setAttribute("tabindex", "-1");
@@ -706,7 +722,7 @@ export function mountCommunityApp({
     try {
       if (route.kind === "profile") {
         const [rawLeaderboard, rawMember] = await Promise.all([
-          api.leaderboard(filters),
+          isYear(filters.period) ? {} : api.leaderboard(filters),
           api.member(route.publicId, filters),
         ]);
         if (!active()) return;
@@ -798,6 +814,14 @@ export function mountCommunityApp({
 
   root.addEventListener("click", async (event) => {
     if (!active()) return;
+    const month = event.target.closest("[data-month]");
+    if (month && isYear(filters.period)) {
+      root.querySelector(".yr-readout").textContent = month.getAttribute("aria-label");
+      for (const item of root.querySelectorAll("[data-month]")) {
+        item.setAttribute("aria-pressed", String(item === month));
+      }
+      return;
+    }
     const target = event.target.closest("[data-community-action]");
     if (!target) return;
     const action = target.dataset.communityAction;
@@ -813,7 +837,7 @@ export function mountCommunityApp({
       try {
         const link = documentRef.createElement("a");
         link.href = posterObjectUrl;
-        link.download = `TokenFleet-排行榜-${new Date().toISOString().slice(0, 10)}.png`;
+        link.download = `TokenFleet-${isYear(filters.period) ? "年度报告" : "排行榜"}-${new Date().toISOString().slice(0, 10)}.png`;
         link.rel = "noopener";
         link.click();
         showToast(root, "已请求浏览器下载；若未出现文件，请允许下载后重试", false, active);
@@ -871,6 +895,21 @@ export function mountCommunityApp({
       const retry = startCapabilities(true);
       updateDirectory();
       settleCapabilities(retry);
+      return;
+    }
+    if (action === "share-year") {
+      const id = communityShareViewerPublicId;
+      if (!active() || !canonicalUrl || !isYear(filters.period) || !id ||
+          id !== focus?.publicId || id !== route.publicId || target.disabled) return;
+      target.disabled = true;
+      try {
+        const selected = normalizePublicMemberDetail(await api.member(id, filters));
+        if (!active() || !selected || selected.publicId !== id || id !== communityShareViewerPublicId) return;
+        const preview = await yearPoster(selected, documentRef, demoMode);
+        if (active() && id === communityShareViewerPublicId) showPosterPreview(preview);
+      } catch {
+        if (active()) showToast(root, "年度分享图生成失败，请刷新后重试", true, active);
+      } finally { target.disabled = false; }
       return;
     }
     if (action === "share-own-rank") {

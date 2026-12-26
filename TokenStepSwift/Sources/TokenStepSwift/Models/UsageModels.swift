@@ -169,7 +169,37 @@ struct UsageTotals: Codable {
 /// `DailyUsage.tools` and `DailyUsage.models` are retained as independent
 /// marginals for backwards compatibility.  They must never be joined to infer
 /// a tool/model relationship; only these rows carry that relationship.
+/// Subset of a daily total, never additional usage. No event times on the wire.
+struct DeepSeekPeak: Codable, Hashable {
+    static let models: Set<String> = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]
+    static let rule = "DeepSeek peak v1 / off-peak 50%"
+    var input = 0
+    var output = 0
+    var read = 0
+    enum CodingKeys: String, CodingKey {
+        case input = "input_tokens"
+        case output = "output_tokens"
+        case read = "cache_read_tokens"
+    }
+
+    static func isPeak(day: String, hour: Int?) -> Bool? {
+        guard ("2026-12-26"..."2027-12-31").contains(day) else { return nil }
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        let calendar = Calendar(identifier: .gregorian)
+        guard let date = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return nil }
+        let md = parts[1] * 100 + parts[2]
+        let holiday = parts[0] == 2027 && (md <= 103 || (205...213).contains(md) ||
+            (403...405).contains(md) || (501...505).contains(md) || md == 609 ||
+            md == 915 || (1001...1007).contains(md))
+        if holiday || [1, 7].contains(calendar.component(.weekday, from: date)) { return false }
+        guard let hour else { return nil }
+        return (9..<12).contains(hour) || (14..<18).contains(hour)
+    }
+}
+
 struct DailyAtomicUsage: Codable, Identifiable, Equatable {
+    var deepseekPeak: DeepSeekPeak?
     var id: String { "\(tool)\u{1F}\(model)" }
     var tool: String
     var model: String
@@ -190,6 +220,7 @@ struct DailyAtomicUsage: Codable, Identifiable, Equatable {
         case cacheReadTokens = "cache_read_tokens"
         case cacheWriteTokens = "cache_write_tokens"
         case totalTokens = "total_tokens"
+        case deepseekPeak = "deepseek_peak"
         case breakdownComplete = "breakdown_complete"
     }
 
@@ -201,6 +232,7 @@ struct DailyAtomicUsage: Codable, Identifiable, Equatable {
         cacheReadTokens: Int,
         cacheWriteTokens: Int,
         totalTokens: Int,
+        deepseekPeak: DeepSeekPeak? = nil,
         breakdownComplete: Bool? = nil
     ) {
         self.tool = tool
@@ -210,6 +242,7 @@ struct DailyAtomicUsage: Codable, Identifiable, Equatable {
         self.cacheReadTokens = cacheReadTokens
         self.cacheWriteTokens = cacheWriteTokens
         self.totalTokens = totalTokens
+        self.deepseekPeak = deepseekPeak
         self.breakdownComplete = breakdownComplete ?? Self.componentsAreComplete(
             inputTokens: inputTokens,
             outputTokens: outputTokens,
@@ -229,6 +262,7 @@ struct DailyAtomicUsage: Codable, Identifiable, Equatable {
         cacheWriteTokens = try container.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
         totalTokens = try container.decodeIfPresent(Int.self, forKey: .totalTokens)
             ?? (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens)
+        deepseekPeak = try container.decodeIfPresent(DeepSeekPeak.self, forKey: .deepseekPeak)
         breakdownComplete = try container.decodeIfPresent(Bool.self, forKey: .breakdownComplete)
             ?? Self.componentsAreComplete(
                 inputTokens: inputTokens,
@@ -745,6 +779,7 @@ struct SourceInfo: Codable {
     var inheritedRecords: Int?
     var inheritedTokens: Int?
     var unknownBreakdownRecords: Int?
+    var modelHints: [String]?
     var accountingRevision: Int?
     var recalibratedFromRevision: Int?
     var tokenBreakdown: SourceTokenBreakdown?
@@ -765,6 +800,7 @@ struct SourceInfo: Codable {
         case inheritedRecords = "inherited_records"
         case inheritedTokens = "inherited_tokens"
         case unknownBreakdownRecords = "unknown_breakdown_records"
+        case modelHints = "model_hints"
         case accountingRevision = "accounting_revision"
         case recalibratedFromRevision = "recalibrated_from_revision"
         case tokenBreakdown = "token_breakdown"

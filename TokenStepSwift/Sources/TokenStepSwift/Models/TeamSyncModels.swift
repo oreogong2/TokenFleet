@@ -14,6 +14,8 @@ struct TeamSyncPersistentState: Codable, Equatable {
     var deviceID: String?
     var enrolledAt: Date?
     var lastSyncAt: Date?
+    var lastAttemptAt: Date? = nil
+    var lastFailureWasOffline: Bool? = nil
     var lastError: String?
     var failureCount: Int
     var retryPolicyVersion: Int
@@ -22,6 +24,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
     var terminalReason: TeamSyncTerminalReason?
     var lastOmittedIncompleteBucketCount: Int
     var lastLedgerVersion: Int?
+    var rejectedUntil: [String: Date] = [:]
     var syncedBucketHashes: [String: String]
 
     enum CodingKeys: String, CodingKey {
@@ -32,6 +35,8 @@ struct TeamSyncPersistentState: Codable, Equatable {
         case deviceID = "device_id"
         case enrolledAt = "enrolled_at"
         case lastSyncAt = "last_sync_at"
+        case lastAttemptAt = "last_attempt_at"
+        case lastFailureWasOffline = "last_failure_was_offline"
         case lastError = "last_error"
         case failureCount = "failure_count"
         case retryPolicyVersion = "retry_policy_version"
@@ -40,6 +45,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
         case terminalReason = "terminal_reason"
         case lastOmittedIncompleteBucketCount = "last_omitted_incomplete_bucket_count"
         case lastLedgerVersion = "last_ledger_version"
+        case rejectedUntil = "rejected_until"
         case syncedBucketHashes = "synced_bucket_hashes"
     }
 
@@ -95,6 +101,8 @@ struct TeamSyncPersistentState: Codable, Equatable {
         deviceID = try container.decodeIfPresent(String.self, forKey: .deviceID)
         enrolledAt = try container.decodeIfPresent(Date.self, forKey: .enrolledAt)
         lastSyncAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncAt)
+        lastAttemptAt = try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        lastFailureWasOffline = try container.decodeIfPresent(Bool.self, forKey: .lastFailureWasOffline)
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         failureCount = try container.decodeIfPresent(Int.self, forKey: .failureCount) ?? 0
         retryPolicyVersion = try container.decodeIfPresent(Int.self, forKey: .retryPolicyVersion) ?? 0
@@ -106,6 +114,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
             forKey: .lastOmittedIncompleteBucketCount
         ) ?? 0
         lastLedgerVersion = try container.decodeIfPresent(Int.self, forKey: .lastLedgerVersion)
+        rejectedUntil = try container.decodeIfPresent([String: Date].self, forKey: .rejectedUntil) ?? [:]
         syncedBucketHashes = try container.decodeIfPresent([String: String].self, forKey: .syncedBucketHashes) ?? [:]
     }
 
@@ -203,5 +212,49 @@ struct FileTeamSyncStateStore: TeamSyncStateStoring {
     func delete() throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try FileManager.default.removeItem(at: url)
+    }
+}
+
+struct PersonalOverview: Decodable {
+    struct Device: Decodable {
+        let label: String
+        let current: Bool
+        let active: Bool
+        let lastUpload: String?
+        let today, last30, year: String
+    }
+    struct Month: Decodable {
+        let month: Int
+        let current, previous: String?
+    }
+    let through: String
+    let firstDay: String?
+    let devices: [Device]
+    let week, priorWeek, dailyAverage: String
+    let activeDays: Int
+    let cacheTenths: Int?
+    let fastestModel: String?
+    let gain, year, priorYear: String
+    let months: [Month]
+}
+
+struct SourceRelease: Decodable, Equatable, Identifiable {
+    let version: String
+    let commit: String
+    var id: String { commit }
+
+    private static func parts(_ label: String) -> [Int]? {
+        guard label.range(of: #"^\d{1,5}\.\d{1,5}\.\d{1,5}-beta\.\d{1,6}$"#,
+                          options: .regularExpression) != nil else { return nil }
+        let parts = label.replacingOccurrences(of: "-beta.", with: ".").split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 ? parts : nil
+    }
+    var isValid: Bool {
+        Self.parts(version) != nil && commit.utf8.count == 40 &&
+            commit.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil
+    }
+    func isNewer(than current: String) -> Bool {
+        guard let old = Self.parts(current), let new = Self.parts(version) else { return false }
+        return old.lexicographicallyPrecedes(new)
     }
 }

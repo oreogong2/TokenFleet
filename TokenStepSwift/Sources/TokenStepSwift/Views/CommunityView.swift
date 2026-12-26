@@ -5,10 +5,15 @@ struct CommunityView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.isScreenshotRendering) private var isScreenshotRendering
 
+    @State private var showDiagnostics = false
+
     var body: some View {
         VStack(spacing: 10) {
             hero
             leaderboardCard
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            PersonalUsageSheet().environmentObject(appState)
         }
         .onAppear {
             if !isScreenshotRendering {
@@ -126,6 +131,15 @@ struct CommunityView: View {
                     .frame(height: 30)
                     .background(Color.tokenGreen, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else {
+                Button(appState.sourceUpdate == nil ? L("健康与设备") : L("健康与设备") + " •") { showDiagnostics = true }
+                    .font(.system(size: 10, weight: .bold)).buttonStyle(.bordered)
+                Button(L("年度报告")) {
+                    appState.openCommunityLeaderboard(isScreenshotRendering: isScreenshotRendering, yearReport: true)
+                }
+                .font(.system(size: 10, weight: .bold))
+                .buttonStyle(.bordered)
+                .disabled(appState.communityLeaderboardURL(isScreenshotRendering: isScreenshotRendering) == nil
+                          || appState.isOpeningCommunityLeaderboard)
                 Button {
                     appState.openCommunityLeaderboard(isScreenshotRendering: isScreenshotRendering)
                 } label: {
@@ -407,5 +421,191 @@ private struct CommunityBoundaryItem: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct PersonalUsageSheet: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var overview: PersonalOverview?
+    @State private var pending: Int?
+    @State private var loading = false
+    @State private var problem = ""
+    @State private var tab = 0
+    @State private var revision = 0
+    @State private var approvedVersion: SourceRelease?
+
+    private func tokens(_ value: String?) -> String {
+        guard let value else { return "—" }
+        return Int(value).map { TokenStepFormat.tokens($0, compact: true) } ?? value
+    }
+
+    private func line(_ label: String, _ detail: String, warning: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(detail).fontWeight(.semibold).multilineTextAlignment(.trailing)
+                .foregroundStyle(warning ? Color.orange : Color.primary)
+        }.padding(.vertical, 3)
+    }
+
+    private func uploadTime(_ stamp: String?) -> String {
+        guard let stamp, let date = ISO8601DateFormatter().date(from: stamp) else { return L("尚未同步") }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private var health: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let state = appState.teamSyncState
+            if !UpdateService.isConfigured {
+                HStack {
+                    Text(UpdateService.currentVersion)
+                    Text(appState.sourceUpdateStatus).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(L("检查更新")) { Task { await appState.checkSourceRelease() } }
+                    if let release = appState.sourceUpdate {
+                        Button(L("升级")) { approvedVersion = release }
+                            .disabled(appState.isRefreshing || appState.isTeamSyncing)
+                    }
+                }
+                Divider()
+            }
+            line(L("上次刷新"), TokenStepFormat.generatedTime(appState.snapshot.generatedAt))
+            line(L("上次检查"), state?.lastAttemptAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+            line(L("上次上传"), state?.lastSyncAt?.formatted(date: .abbreviated, time: .shortened) ?? L("尚未同步"))
+            line(L("待上传日汇总"), pending.map(String.init) ?? "—", warning: (pending ?? 0) > 0)
+            if let state, state.lastOmittedIncompleteBucketCount > 0 {
+                line(L("上轮未上传"), String(state.lastOmittedIncompleteBucketCount), warning: true)
+            }
+            if let error = appState.teamSyncActionError ?? state?.lastError {
+                Text(error).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if let retry = state?.nextAttemptAt {
+                line(L("下次重试"), retry.formatted(date: .abbreviated, time: .shortened))
+            }
+            Divider()
+            if let hints = appState.snapshot.sources["Codex"]?.modelHints, !hints.isEmpty {
+                line(L("未确认型号 · 仅本机提示"), hints.joined(separator: "、"))
+            }
+            ForEach(appState.snapshot.sources.keys.sorted(), id: \.self) { name in
+                if let source = appState.snapshot.sources[name] {
+                    let status = source.status ?? "unknown"
+                    if !["missing", "missing_db", "missing_import", "disabled"].contains(status) ||
+                        ["Codex", "Claude Code", "CC Switch Proxy"].contains(name) {
+                        line(name, sourceText(status, source.records ?? 0),
+                             warning: !["ok", "covered_by_proxy", "missing", "missing_db", "disabled"].contains(status))
+                    }
+                }
+            }
+        }
+    }
+
+    private func sourceText(_ status: String, _ count: Int) -> String {
+        switch status {
+        case "ok": return L("已计入") + " · \(count)"
+        case "covered_by_proxy": return L("已由 CC Switch 计入")
+        case "missing", "missing_db", "missing_import": return L("未发现数据源")
+        case "disabled": return L("默认关闭")
+        case "schema_missing_data_source": return L("缺来源标记，请升级")
+        case "missing_valid_rows", "discovered_no_usage": return L("暂无有效记录")
+        case "schema_mismatch", "schema_unreadable", "missing_table": return L("结构待适配")
+        default: return L("未计入，请检查") + " · " + status
+        }
+    }
+
+    private func devices(_ value: PersonalOverview) -> some View {
+        ForEach(value.devices, id: \.label) { device in
+            VStack(alignment: .leading, spacing: 5) {
+                Text(device.label + (device.current ? " · " + L("本机") : ""))
+                    .font(.headline).foregroundStyle(Color.tokenGreenDark)
+                line(L("上次上传"), device.active ? uploadTime(device.lastUpload) : L("已停用"))
+                line(L("今日"), tokens(device.today))
+                line(L("近 30 天"), tokens(device.last30))
+                line(L("今年累计"), tokens(device.year))
+                Divider()
+            }
+        }
+    }
+
+    private func trends(_ value: PersonalOverview) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            line(L("本周 / 上周同期"), tokens(value.week) + " / " + tokens(value.priorWeek))
+            if let now = Double(value.week), let last = Double(value.priorWeek), last > 0 {
+                line(L("较上周同期"), String(format: "%+.1f%%", (now / last - 1) * 100))
+            }
+            line(L("本周用量增加最多"), value.fastestModel.map { $0 + "  +" + tokens(value.gain) } ?? "—")
+            line(L("近 30 天日均"), tokens(value.dailyAverage))
+            line(L("近 30 天活跃天数"), String(value.activeDays))
+            line(L("近 30 天缓存占比"), value.cacheTenths.map { String(format: "%.1f%%", Double($0)/10) } ?? "—")
+            Divider()
+            line(L("今年累计 / 去年全年"), tokens(value.year) + " / " + tokens(value.priorYear))
+            ForEach(value.months, id: \.month) { row in
+                line(String(row.month) + L("月"), tokens(row.current) + " / " + tokens(row.previous))
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Text(L("个人用量")).font(.title2.bold())
+                Spacer()
+                Button(L("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Picker("", selection: $tab) {
+                Text(L("健康检查")).tag(0)
+                Text(L("我的设备")).tag(1)
+                Text(L("个人趋势")).tag(2)
+            }.labelsHidden().pickerStyle(.segmented)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if tab == 0 { health }
+                    else if let overview {
+                        Text(L("仅本人可见 · 已同步记录") + "  " + (overview.firstDay ?? "—") + " – " + overview.through)
+                            .foregroundStyle(.secondary)
+                        if tab == 1 { devices(overview) } else { trends(overview) }
+                    } else if loading { ProgressView() }
+                    else { Text(problem).foregroundStyle(.secondary) }
+                }.padding(.trailing, 8).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            HStack {
+                Button(L("重新检查")) { appState.refresh(); revision += 1 }
+                Spacer()
+                if appState.isRefreshing || appState.isTeamSyncing || loading { ProgressView().controlSize(.small) }
+                Button(L("立即同步")) { appState.syncTeamUsage(force: true) }
+                    .disabled(!appState.settings.teamSyncEnabled || !appState.isCommunitySyncEnrollmentCompatible ||
+                              appState.isTeamSyncing || appState.isRefreshing)
+            }
+        }
+        .padding(24).frame(width: 520, height: 490).monospacedDigit()
+        .alert(item: $approvedVersion) { version in
+            Alert(title: Text(L("升级") + " " + version.version),
+                  message: Text(L("请核对官方发布的完整提交号。确认后将退出并重新编译，保留连接和数据。") + "\n" + version.commit),
+                  primaryButton: .default(Text(L("升级"))) { appState.installSourceRelease(version) },
+                  secondaryButton: .cancel(Text(L("取消"))))
+        }
+        .onChange(of: appState.teamSyncState?.devicePublicID) { _, _ in dismiss() }
+        .onChange(of: appState.isTeamSyncing) { _, busy in if !busy { revision += 1 } }
+        .onChange(of: appState.isRefreshing) { _, busy in if !busy { revision += 1 } }
+        .onChange(of: tab) { _, v in if v != 0 && overview == nil { revision += 1 } }
+        .task(id: revision) {
+            guard !appState.isRefreshing, !appState.isTeamSyncing else { return }
+            loading = true
+            defer { if !Task.isCancelled { loading = false } }
+            let count = await appState.pendingCount()
+            guard !Task.isCancelled else { return }
+            pending = count
+            guard tab != 0 else { overview = nil; return }
+            do {
+                let result = try await appState.personalOverview()
+                if !Task.isCancelled { overview = result }
+            } catch {
+                if !Task.isCancelled {
+                    overview = nil
+                    problem = L("请确认已连接，且服务端已升级后再试。")
+                }
+            }
+        }
     }
 }

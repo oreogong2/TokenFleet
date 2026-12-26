@@ -86,6 +86,7 @@ TokenFleet 对 CC Switch 的支持定位为实验性的高级统计来源，sour
 当前 MVP 只读 `~/.cc-switch/cc-switch.db` 的 `proxy_request_logs` 表，并且只统计：
 
 - `status_code >= 200 and status_code < 300`
+- beta.19 允许缺少 `pricing_model` 的表依次使用 `model` 和 `request_model`。旧表没有数据时显示暂无有效记录。
 - `data_source = proxy`；缺少该列、值为空或为其他来源时都不计入
 - `input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens > 0`
 

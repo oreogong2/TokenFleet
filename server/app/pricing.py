@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import deepseek
 from .models import DailyUsage, Organization, PriceVersion, utcnow
 
 
@@ -78,7 +79,7 @@ def find_price(
         # choose a price by insertion order. Operators must resolve the ambiguity.
         rates = {(p.currency, p.input_per_million, p.output_per_million,
                   p.cache_read_per_million, p.cache_write_per_million,
-                  p.cache_read_price_known, p.cache_write_price_known) for p in newest}
+                  p.cache_read_price_known, p.cache_write_price_known, p.pricing_note == deepseek.RULE) for p in newest}
         if len(rates) != 1:
             return None
         return max(newest, key=lambda p: (p.created_at, p.id))
@@ -189,7 +190,7 @@ def reprice_usage(
                              tool=row.tool, model=row.model, source=row.source,
                              input_tokens=row.input_tokens, output_tokens=row.output_tokens,
                              cache_read_tokens=row.cache_read_tokens, cache_write_tokens=row.cache_write_tokens,
-                             completeness='exact')
+                             deepseek_peak=row.deepseek_peak, completeness='exact')
         cost = derived_cost_microunits(bucket, price)
         if cost is None:
             no_price += 1

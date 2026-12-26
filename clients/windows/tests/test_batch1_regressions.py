@@ -106,6 +106,29 @@ class BatchOneRegressions(unittest.TestCase):
             self.assertEqual(state.last_omitted_bucket_count, 1)
             self.assertEqual(len(json.loads(transport.uploads[-1][1])['buckets']), 1)
 
+    def test_all_rejected_and_empty_never_advance_success(self):
+        from tokenfleet.client import AllRejected
+        with tempfile.TemporaryDirectory() as temporary:
+            transport = test_client.FixtureTransport("22222222-2222-4222-8222-222222222222")
+            buckets = [dict(test_client.ClientTests.bucket)]
+            client = self.client(Path(temporary),transport,buckets)
+            accepted = client.sync().generated_at
+            buckets.clear()
+            self.assertEqual(client.sync().buckets,0)
+            self.assertEqual(client.pending_count(buckets),0)
+            self.assertEqual(client.state_store.load().last_sync_at,accepted)
+            buckets.append(dict(test_client.ClientTests.bucket))
+            self.assertEqual(client.pending_count(buckets),0)
+            buckets[0]["input_tokens"] += 1
+            transport.post_bytes = mock.Mock(side_effect=NetworkError("unaccepted", status=422,rejected_indices=(0,)))
+            with self.assertRaises(AllRejected):
+                client.sync()
+            after = client.state_store.load()
+            self.assertEqual(after.last_sync_at,accepted)
+            self.assertEqual(after.consecutive_sync_failures,1)
+            self.assertEqual(after.last_omitted_bucket_count,1)
+            self.assertEqual(client.pending_count(buckets),1)
+
     def test_failure_preserves_success_and_does_not_log_response(self):
         class Transport(test_client.FixtureTransport):
             def post_bytes(self, *args, **kwargs):

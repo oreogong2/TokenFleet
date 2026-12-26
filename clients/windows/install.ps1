@@ -4,6 +4,7 @@ param(
     [string]$CommunityServer,
     [switch]$ValidateOnly,
     [switch]$NoPathUpdate,
+    [switch]$FromUpgradeHelper,
     [switch]$NoOpen
 )
 
@@ -95,22 +96,28 @@ $runtimeRoot = Join-Path $installRoot "runtime"
 $runtimePython = Join-Path $runtimeRoot "Scripts\python.exe"
 $dashboardPidPath = Join-Path $dataRoot "local-dashboard.pid"
 $actionTokenPath = Join-Path $dataRoot "local-dashboard.token"
-$scheduledTaskWasRegistered = $null -ne (Get-ScheduledTask -TaskName "TokenFleet Community Sync" -ErrorAction SilentlyContinue)
-$dashboardWasRunning = $false
-if (Test-Path -LiteralPath $dashboardPidPath) {
-    $dashboardPidText = [System.IO.File]::ReadAllText($dashboardPidPath).Trim()
-    $dashboardPid = 0
-    if ([int]::TryParse($dashboardPidText, [ref]$dashboardPid) -and $dashboardPid -gt 0) {
-        $dashboardProcess = Get-Process -Id $dashboardPid -ErrorAction SilentlyContinue
-        if ($null -ne $dashboardProcess -and (Test-Path -LiteralPath $runtimePython)) {
-            $processPath = [System.IO.Path]::GetFullPath($dashboardProcess.Path)
-            if ($processPath -ieq [System.IO.Path]::GetFullPath($runtimePython)) {
-                Stop-Process -Id $dashboardPid -Force -ErrorAction Stop
-                $dashboardWasRunning = $true
-            }
-        }
+New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+$operationLease = $null
+$installLease = $null
+try {
+    if (-not $FromUpgradeHelper) {
+        $operationLease = [IO.File]::Open((Join-Path $dataRoot "operation.lock"), 'OpenOrCreate', 'ReadWrite', 'None')
+    }
+    $installLease = [IO.File]::Open((Join-Path $dataRoot "installer.lock"), 'OpenOrCreate', 'ReadWrite', 'None')
+    $scheduledTaskWasRegistered = $null -ne (Get-ScheduledTask -TaskName "TokenFleet Community Sync" -ErrorAction SilentlyContinue)
+$loginWasRegistered = $false
+try {
+    $runRegistry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Run")
+    if ($null -ne $runRegistry) {
+        try { $loginWasRegistered = $null -ne $runRegistry.GetValue("TokenFleetCommunitySync", $null) }
+        finally { $runRegistry.Dispose() }
     }
 }
+catch {
+    Write-Warning "Unable to check login startup. Will check scheduled sync independently."
+}
+$workerPython = Join-Path $installRoot "runtime\Scripts\pythonw.exe"
+$workerScript = Join-Path $installRoot "app\tokenfleet_cli.py"
 $stagingRoot = Join-Path $installRoot (".install-staging-" + [guid]::NewGuid().ToString("N"))
 $stagedApp = Join-Path $stagingRoot "app"
 $oldApp = Join-Path $installRoot "app.previous"
@@ -163,7 +170,13 @@ Path(sys.argv[1]).write_bytes(secrets.token_urlsafe(32).encode() + bytes((10,)))
 }
 $tokenAcl = [System.Security.AccessControl.FileSecurity]::new()
 $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$tokenAcl.SetOwner($currentUserSid)
+# The current user created the token. Changing its owner again during an
+# in-place upgrade can require privileges a standard user does not hold.
+# Only replace the access rules; check the resulting DACL before publishing.
+$originalOwner = (Get-Acl -LiteralPath $actionTokenPath).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($originalOwner -notin @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")) {
+    throw "Unexpected local action token owner."
+}
 $tokenAcl.SetAccessRuleProtection($true, $false)
 foreach ($sidValue in @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")) {
     $sid = [System.Security.Principal.SecurityIdentifier]::new($sidValue)
@@ -174,36 +187,75 @@ foreach ($sidValue in @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")) {
     )
     [void]$tokenAcl.AddAccessRule($rule)
 }
-Set-Acl -LiteralPath $actionTokenPath -AclObject $tokenAcl
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    [IO.File]::SetAccessControl($actionTokenPath, $tokenAcl)
+}
+else {
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($actionTokenPath), $tokenAcl)
+}
+$applied = Get-Acl -LiteralPath $actionTokenPath
+$expectedSids = @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")
+$grants = @($applied.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+if (-not $applied.AreAccessRulesProtected -or $grants.Count -ne 3 -or
+    $applied.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $originalOwner) {
+    throw "Local action token permissions could not be verified."
+}
+foreach ($expectedSid in $expectedSids) {
+    $matchesForSid = @($grants | Where-Object {
+        $_.IdentityReference.Value -eq $expectedSid -and
+        $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+        $_.FileSystemRights -eq [System.Security.AccessControl.FileSystemRights]::FullControl
+    })
+    if ($matchesForSid.Count -ne 1) { throw "Local action token access rules are incorrect." }
+}
 
 & $runtimePython -m compileall -q $stagedApp
 if ($LASTEXITCODE -ne 0) {
     throw "TokenFleet source validation failed."
 }
 
+# Keep the existing dashboard and login worker running until staging succeeds.
+& $runtimePython -B (Join-Path $stagedApp "tokenfleet_cli.py") --version
+if ($LASTEXITCODE -ne 0) { throw "Staged application self-check failed." }
+$workerWasRunning = $false
+$dashboardWasRunning = $false
+$published = $false
+$movedOriginal = $false
 try {
+if (Test-Path -LiteralPath $workerPython) {
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object {
+        $_.ExecutablePath -ieq $workerPython -and
+        $_.CommandLine -match ('(?i)(?:^|\s)"?' + [regex]::Escape($workerScript) + '"?\s+_worker(?:\s|$)')
+    } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
+        $workerWasRunning = $true
+    }
+}
+if (Test-Path -LiteralPath $dashboardPidPath) {
+    $dashboardPidText = [System.IO.File]::ReadAllText($dashboardPidPath).Trim()
+    $dashboardPid = 0
+    if ([int]::TryParse($dashboardPidText, [ref]$dashboardPid) -and $dashboardPid -gt 0) {
+        $dashboardProcess = Get-Process -Id $dashboardPid -ErrorAction SilentlyContinue
+        if ($null -ne $dashboardProcess -and (Test-Path -LiteralPath $runtimePython)) {
+            $processPath = [System.IO.Path]::GetFullPath($dashboardProcess.Path)
+            if ($processPath -ieq [System.IO.Path]::GetFullPath($runtimePython)) {
+                Stop-Process -Id $dashboardPid -Force -ErrorAction Stop
+                $dashboardWasRunning = $true
+            }
+        }
+    }
+}
     if (Test-Path -LiteralPath $oldApp) {
         Remove-Item -LiteralPath $oldApp -Recurse -Force
     }
     if (Test-Path -LiteralPath $appRoot) {
         Move-Item -LiteralPath $appRoot -Destination $oldApp
+        $movedOriginal = $true
     }
     Move-Item -LiteralPath $stagedApp -Destination $appRoot
-    if (Test-Path -LiteralPath $oldApp) {
-        Remove-Item -LiteralPath $oldApp -Recurse -Force
-    }
-}
-catch {
-    if (-not (Test-Path -LiteralPath $appRoot) -and (Test-Path -LiteralPath $oldApp)) {
-        Move-Item -LiteralPath $oldApp -Destination $appRoot
-    }
-    throw
-}
-finally {
-    if (Test-Path -LiteralPath $stagingRoot) {
-        Remove-Item -LiteralPath $stagingRoot -Recurse -Force
-    }
-}
+    $published = $true
+    & $runtimePython -B (Join-Path $appRoot "tokenfleet_cli.py") --version
+    if ($LASTEXITCODE -ne 0) { throw "Installed application self-check failed." }
 
 $launcher = Join-Path $binRoot "tokenfleet.cmd"
 $entrypoint = Join-Path $appRoot "tokenfleet_cli.py"
@@ -213,20 +265,6 @@ $openLauncher = Join-Path $binRoot "tokenfleet-open.cmd"
 $openLauncherText = "@echo off`r`n`"$runtimePython`" `"$entrypoint`" open`r`n"
 [System.IO.File]::WriteAllText($openLauncher, $openLauncherText, [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText((Join-Path $installRoot ".installed"), "source-install-v3`r`n", [System.Text.UTF8Encoding]::new($false))
-
-if ($scheduledTaskWasRegistered) {
-    $refreshScheduledTask = @'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from tokenfleet.scheduler import register
-register(Path(sys.argv[2]), python_executable=Path(sys.argv[3]))
-'@
-    & $runtimePython -B -c $refreshScheduledTask $appRoot $entrypoint $runtimePython
-    if ($LASTEXITCODE -ne 0) {
-        throw "TokenFleet scheduled sync could not be upgraded to the isolated runtime."
-    }
-}
 
 $shell = New-Object -ComObject WScript.Shell
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "TokenFleet.lnk"
@@ -250,12 +288,55 @@ if (-not $NoPathUpdate) {
 }
 
 Write-Output "TokenFleet Windows client installed."
-Write-Output "Open a new terminal, then run: tokenfleet connect"
+if (-not (Test-Path -LiteralPath $credentialPath)) {
+    Write-Output "Open a new terminal, then run: tokenfleet connect"
+}
 Write-Output "The one-time code is requested with hidden input and is never placed in command history."
 Write-Output "Desktop and Start Menu shortcuts open the self-healing local statistics page."
 if (-not $NoOpen) {
-    Start-Process -FilePath $openLauncher | Out-Null
+    Start-Process -FilePath $openLauncher -WorkingDirectory $installRoot | Out-Null
 }
 elseif ($dashboardWasRunning) {
-    Start-Process -FilePath $runtimePython -ArgumentList @($entrypoint, "_serve") -WindowStyle Hidden | Out-Null
+    Start-Process -WorkingDirectory $installRoot -FilePath $runtimePython -ArgumentList @("`"$entrypoint`"", "_serve") -WindowStyle Hidden | Out-Null
+}
+
+}
+catch {
+    if ($movedOriginal -and (Test-Path -LiteralPath $oldApp)) {
+        if ($published -and (Test-Path -LiteralPath $appRoot)) {
+            Move-Item -LiteralPath $appRoot -Destination (Join-Path $stagingRoot "failed-app")
+        }
+        if (-not (Test-Path -LiteralPath $appRoot)) {
+            Move-Item -LiteralPath $oldApp -Destination $appRoot
+        }
+    }
+    if (Test-Path -LiteralPath $workerScript) {
+        if ($dashboardWasRunning) {
+            Start-Process -WorkingDirectory $installRoot -FilePath $runtimePython -ArgumentList @("`"$workerScript`"", "_serve") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        }
+        if ($workerWasRunning) {
+            Start-Process -WorkingDirectory $installRoot -FilePath $workerPython -ArgumentList @("`"$workerScript`"", "_worker") -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+    throw
+}
+finally {
+    if (Test-Path -LiteralPath $stagingRoot) {
+        Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Publish automatic startup last. No rollback-sensitive step follows registration.
+if ($scheduledTaskWasRegistered -or $loginWasRegistered -or (Test-Path -LiteralPath $credentialPath)) {
+    try {
+        & $runtimePython -B $entrypoint _refresh-schedule
+        if ($LASTEXITCODE -ne 0) { throw "Schedule refresh failed" }
+    } catch {
+        Write-Warning "Could not confirm automatic sync. Run tokenfleet status or tokenfleet sync."
+    }
+}
+}
+finally {
+    if ($null -ne $installLease) { $installLease.Dispose() }
+    if ($null -ne $operationLease) { $operationLease.Dispose() }
 }

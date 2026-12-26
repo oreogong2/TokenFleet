@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import Foundation
 import UniformTypeIdentifiers
 
@@ -74,11 +75,52 @@ final class AppState: ObservableObject {
     @Published private(set) var isOpeningCommunityLeaderboard = false
     @Published private(set) var cursorImportStatus: String?
     @Published private(set) var cursorImportedUsageRecordCount: Int? = nil
+    @Published private(set) var sourceUpdate: SourceRelease?
+    @Published private(set) var sourceUpdateStatus = ""
+    private var checkingSource = false
     @Published var lastError: String?
 
     private var timer: Timer?
     private var foregroundTimer: Timer?
     private var teamSyncTimer: Timer?
+    private var pathMonitor: NWPathMonitor?
+    private var wakeObserver: NSObjectProtocol?
+    private var recoveryTask: Task<Void, Never>?
+    private var lastRecovery: Date?
+    private var recoveryDevice: String?
+
+    private func observeConnectivity() {
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in self?.scheduleOfflineRecovery() }
+        }
+        monitor.start(queue: DispatchQueue(label: "TokenFleet.network", qos: .utility))
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleOfflineRecovery() }
+        }
+    }
+
+    private func scheduleOfflineRecovery() {
+        guard let state = teamSyncState, settings.teamSyncEnabled, state.isEnrolled,
+              !state.automaticRetryStopped, state.lastFailureWasOffline == true else { return }
+        recoveryTask?.cancel()
+        let delay = max(3, 60 - Date().timeIntervalSince(lastRecovery ?? .distantPast))
+        recoveryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(min(delay, 60) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.settings.teamSyncEnabled,
+                  self.pathMonitor?.currentPath.status == .satisfied,
+                  self.teamSyncState?.devicePublicID == state.devicePublicID,
+                  self.teamSyncState?.lastFailureWasOffline == true,
+                  self.teamSyncState?.automaticRetryStopped == false else { return }
+            self.lastRecovery = Date()
+            self.recoveryDevice = state.devicePublicID
+            self.syncTeamUsage(force: false)
+        }
+    }
     private var initialUsageRefreshTask: Task<Void, Never>?
     private var teamSyncStateLoadTask: Task<Void, Never>?
     private var pendingInitialRankRefresh = false
@@ -141,6 +183,7 @@ final class AppState: ObservableObject {
         fixedCommunityServerOrigin = communityServerOrigin
         loadSettings()
         startSnapshotLoad()
+        observeConnectivity()
         loadInitialTeamSyncState() // Schedules the sync timer after loading the enrollment.
         scheduleInitialUsageRefresh()
         applyDefaultAutostartIfNeeded()
@@ -150,6 +193,9 @@ final class AppState: ObservableObject {
     }
 
     deinit {
+        pathMonitor?.cancel()
+        recoveryTask?.cancel()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         timer?.invalidate()
         foregroundTimer?.invalidate()
         teamSyncTimer?.invalidate()
@@ -294,7 +340,72 @@ final class AppState: ObservableObject {
         )
     }
 
-    func openCommunityLeaderboard(isScreenshotRendering: Bool) {
+    func checkSourceRelease() async {
+        guard !checkingSource, !UpdateService.isConfigured, let origin = fixedCommunityServerOrigin else { return }
+        checkingSource = true
+        defer { checkingSource = false }
+        sourceUpdate = nil
+        sourceUpdateStatus = L("检查中…")
+        do {
+            var request = URLRequest(url: origin.appendingPathComponent("desktop-release.json"))
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let loader = BoundedDataLoader(maximumBytes: 2048,
+                configuration: BoundedNetworkPolicy.ephemeralConfiguration(requestTimeout: 8, resourceTimeout: 12))
+            let (data, response) = try await loader.load(request)
+            guard response.statusCode == 200, response.url == request.url,
+                  let release = try? JSONDecoder().decode(SourceRelease.self, from: data),
+                  release.isValid else { throw TeamSyncProtocolError.invalidServerURL }
+            if release.isNewer(than: UpdateService.currentVersion) {
+                sourceUpdate = release
+                sourceUpdateStatus = L("发现新版本") + " " + release.version
+            } else {
+                sourceUpdateStatus = L("已是最新版本")
+            }
+        } catch {
+            sourceUpdateStatus = L("暂时无法检查版本")
+        }
+    }
+
+    func installSourceRelease(_ confirmed: SourceRelease) {
+        guard sourceUpdate == confirmed, confirmed.isValid,
+              confirmed.isNewer(than: UpdateService.currentVersion), !UpdateService.isConfigured,
+              !isTeamSyncing, !isRefreshing, let origin = fixedCommunityServerOrigin,
+              let helper = Bundle.main.url(forResource: "source_upgrade", withExtension: "py")
+        else { sourceUpdateStatus = L("暂时无法升级"); return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        task.arguments = ["-I", "-B", helper.path, "--origin", origin.absoluteString,
+                          "--current", UpdateService.currentVersion, "--version", confirmed.version,
+                          "--commit", confirmed.commit, "--parent", String(ProcessInfo.processInfo.processIdentifier)]
+        task.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        do {
+            try task.run()
+            NSApp.terminate(nil)
+        } catch { sourceUpdateStatus = L("暂时无法升级") }
+    }
+
+    func personalOverview() async throws -> PersonalOverview {
+        guard let origin = fixedCommunityServerOrigin, isCommunitySyncEnrollmentCompatible,
+              let device = teamSyncState?.devicePublicID else { throw TeamSyncProtocolError.notEnrolled }
+        let value = try await TeamSyncService.live.fetchPersonalOverview(serverURL: origin.absoluteString)
+        guard teamSyncState?.devicePublicID == device else { throw TeamSyncProtocolError.operationCancelled }
+        return value
+    }
+
+    func pendingCount() async -> Int? {
+        guard let state = teamSyncState, state.isEnrolled, let sample = snapshotForSync else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let data = try? TeamSyncProtocol.dailyBucketBuild(snapshot: sample) else { return nil as Int? }
+            return data.buckets.reduce(into: 0) { count, bucket in
+                if let floor = state.uploadNotBeforeDate, bucket.date < floor { return }
+                if bucket.model == UsageModelPrivacy.redacted || UsageModelPrivacy.isPath(bucket.model) { return }
+                if let hash = try? TeamSyncProtocol.contentHash(for: bucket),
+                   state.rejectedUntil[hash] != nil || hash != state.syncedBucketHashes[bucket.naturalKey] { count += 1 }
+            }
+        }.value
+    }
+
+    func openCommunityLeaderboard(isScreenshotRendering: Bool, yearReport: Bool = false) {
         guard !isScreenshotRendering,
               !isOpeningCommunityLeaderboard,
               let normalPublicURL = communityLeaderboardURL(
@@ -317,7 +428,7 @@ final class AppState: ObservableObject {
                           serverURL: fixedCommunityServerOrigin.absoluteString,
                           isEnrolled: true,
                           isScreenshotRendering: false,
-                          grant: grant.grant
+                          grant: grant.grant, annualMember: yearReport ? grant.publicID : nil
                       )
                 else {
                     throw TeamSyncProtocolError.operationCancelled
@@ -353,6 +464,10 @@ final class AppState: ObservableObject {
             credentialStorageAvailable = available
             guard !isTeamSyncing, teamSyncState == nil else { return }
             teamSyncState = loadedState
+            if settings.teamSyncEnabled && isCommunitySyncEnrollmentCompatible {
+                Task { await checkSourceRelease() }
+            }
+            scheduleOfflineRecovery()
             if teamSyncState?.isEnrolled != true {
                 communityRank = nil
                 additionalDeviceCode = nil
@@ -502,6 +617,7 @@ final class AppState: ObservableObject {
                 syncTeamUsage(force: false)
             } else if pendingSync.deferUntilNextRequest() {
                 configureTeamSyncTimer()
+                if recoveryDevice != nil { scheduleOfflineRecovery() }
             }
             isRefreshing = false
             if pendingRefreshAfterCurrent {
@@ -867,6 +983,8 @@ final class AppState: ObservableObject {
             return
         }
         isTeamSyncing = true
+        let restored = recoveryDevice == device
+        recoveryDevice = nil
         if force { teamSyncActionError = nil }
         Task {
             defer {
@@ -888,7 +1006,8 @@ final class AppState: ObservableObject {
                 let state = try await TeamSyncService.live.synchronize(
                     snapshot: snapshotToSync,
                     serverURL: fixedCommunityServerOrigin.absoluteString,
-                    force: force
+                    force: force,
+                    networkRestored: restored
                 )
                 teamSyncState = state
                 teamSyncActionError = nil
@@ -1296,8 +1415,8 @@ final class AppState: ObservableObject {
             interval = max(1, nextAttemptAt.timeIntervalSince(now))
         } else if !hasUsageSnapshot || !credentialStorageAvailable {
             interval = 60
-        } else if let lastSyncAt = state.lastSyncAt {
-            interval = max(10, (15 * 60) - now.timeIntervalSince(lastSyncAt))
+        } else if let checkedAt = state.lastAttemptAt ?? state.lastSyncAt {
+            interval = max(10, (15 * 60) - now.timeIntervalSince(checkedAt))
         } else {
             interval = 10
         }

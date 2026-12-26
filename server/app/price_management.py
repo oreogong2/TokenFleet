@@ -31,6 +31,7 @@ from .dependencies import bearer, get_current_user, get_device_principal, get_se
 from .models import DailyUsage, Organization, PriceManagementCredential, PriceVersion, User, UserRole, utcnow
 from .pricing import catalog_fingerprint, find_price, load_prices, normalize_model, normalize_tool, reprice_usage
 from .public_projection import resolve_public_organization
+from . import deepseek
 from .schemas import PriceCreate, StrictModel
 from .security import DevicePrincipal, opaque_token_hash, require_admin
 
@@ -114,6 +115,14 @@ class OfficialPriceImport(PriceCreate):
         }.get(host, ())
         if not canonical.startswith(families) or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,127}', canonical):
             raise ValueError('model family does not match the official price source')
+        if (canonical in deepseek.MODELS and (self.effective_from is None or self.effective_from >= deepseek.FIRST_DAY) and self.pricing_note != deepseek.RULE):
+            raise ValueError("time-of-use prices require an explicit peak schedule")
+        if self.pricing_note == deepseek.RULE:
+            if (self.model not in deepseek.MODELS or self.tool != '*' or self.currency != 'USD'
+                    or self.source_url.rstrip('/') != 'https://api-docs.deepseek.com/quick_start/pricing'
+                    or self.cache_read_per_million is None or self.cache_write_per_million is not None
+                    or not self.effective_from or not deepseek.FIRST_DAY <= self.effective_from <= deepseek.LAST_DAY):
+                raise ValueError("invalid DeepSeek peak price scope")
         if host in ('cursor.com', 'prod.cursor.com'):
             # Cursor CSV retains the billed variant. An SDK's bare model ID
             # may resolve to Fast, so never price other tools from this page.
@@ -121,8 +130,9 @@ class OfficialPriceImport(PriceCreate):
                 raise ValueError('Cursor prices require the Cursor tool and an exact billed Composer 2.5 variant')
         elif host == 'aistudio.google.com':
             # Thinking suffixes are official Antigravity selectors, not provider-wide aliases.
-            base = re.fullmatch(r'gemini-4-(carbon|neon|hydrogen)', self.model)
+            base = re.fullmatch(r'gemini-(helium|4-(carbon|neon|hydrogen))', self.model)
             effort = re.fullmatch(r'gemini-4-((carbon|neon|hydrogen)-(low|medium|high)|(neon|hydrogen)-xhigh)', self.model)
+            effort = effort or re.fullmatch(r'gemini-helium-(low|medium|high|xhigh)', self.model)
             if not ((base and self.tool == '*') or (effort and self.tool == 'Antigravity')):
                 raise ValueError('unsupported Gemini model or tool scope')
             if self.cache_write_per_million is not None:
@@ -216,7 +226,7 @@ def verified_prices(session: Session, org_id: str) -> list[PriceVersion]:
 
 
 def public_catalog(session: Session, org_id: str, *, legacy_client: bool = False,
-                   include_gemini: bool = False, include_cursor: bool = False) -> dict:
+                   include_gemini: bool = False, include_cursor: bool = False, include_beta19: bool = False) -> dict:
     prices = verified_prices(session, org_id)
     if legacy_client:
         hosts = LEGACY_CLIENT_SOURCE_HOSTS
@@ -225,6 +235,9 @@ def public_catalog(session: Session, org_id: str, *, legacy_client: bool = False
         if include_cursor:
             hosts = hosts | {'cursor.com', 'prod.cursor.com'}
         prices = [p for p in prices if urlsplit(p.source_url).hostname in hosts]
+        if not include_beta19:
+            prices = [p for p in prices if p.pricing_note != deepseek.RULE
+                      and not p.model.startswith('gemini-helium')]
     fields = ('id', 'tool', 'model', 'currency', 'input_per_million', 'output_per_million',
               'cache_read_per_million', 'cache_write_per_million', 'effective_from',
               'source_url', 'source_checked_at', 'effective_basis')
@@ -252,7 +265,8 @@ def read_public_catalog(request: Request, session: Session = Depends(get_session
     org = resolve_public_organization(session, settings.public_org_slug)
     result = public_catalog(session, org.id, legacy_client=True,
                             include_gemini=request.query_params.get('include_gemini') == '1',
-                            include_cursor=request.query_params.get('include_cursor') == '1')
+                            include_cursor=request.query_params.get('include_cursor') == '1',
+                            include_beta19=request.query_params.get('include_beta19') == '1')
     headers = {'ETag': '"' + result['version'] + '"', 'Cache-Control': 'public, max-age=60'}
     if request.headers.get('If-None-Match') == headers['ETag']:
         return Response(status_code=304, headers=headers)
@@ -320,6 +334,9 @@ def missing_prices(actor: PricePrincipal = Depends(get_price_principal),
         group['token_total'] += row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens
         price = find_price(session, org_id=actor.org_id, tool=row.tool, model=row.model,
                            usage_date=row.usage_date, catalog=prices, public_only=True)
+        if price and price.pricing_note == deepseek.RULE and (
+                row.deepseek_peak is None or row.model.lower() != price.model or row.cache_write_tokens):
+            continue
         if price and (not row.cache_read_tokens or price.cache_read_price_known) and (
                 not row.cache_write_tokens or price.cache_write_price_known):
             group['catalog_backfillable_rows'] += 1

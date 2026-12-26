@@ -9,10 +9,10 @@ const actionHeaders = {"X-TokenFleet-Action": "1", "X-TokenFleet-Token": actionT
 const formatTokens = (value) => new Intl.NumberFormat("zh-CN", {notation: value >= 1000000 ? "compact" : "standard", maximumFractionDigits: 1}).format(value || 0);
 
 function bars(target, values) {
-  const entries = Object.entries(values || {});
+  const entries = Object.entries(values || {}).sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
   if (!entries.length) { target.innerHTML = '<p class="empty">暂无本周记录</p>'; return; }
-  const max = Math.max(...entries.map(([, value]) => value));
-  target.innerHTML = entries.slice(0, 8).map(([name, value]) => `<div class="bar"><div><span title="${escapeHTML(name)}">${escapeHTML(name)}</span><b>${formatTokens(value)}</b></div><i style="--value:${Math.max(3, value / max * 100)}%"></i></div>`).join("");
+  const max = entries.reduce((largest, [, value]) => Math.max(largest, value), 1);
+  target.innerHTML = entries.map(([name, value]) => `<div class="bar"><div><span title="${escapeHTML(name)}">${escapeHTML(name)}</span><b>${formatTokens(value)}</b></div><progress value="${Number(value)}" max="${max}" aria-label="${escapeHTML(name)}"></progress></div>`).join("");
 }
 
 function escapeHTML(value) {
@@ -51,6 +51,7 @@ async function fetchLocal() {
 }
 
 async function load() {
+  clearPersonal();
   const current = ++generation;
   $("#status").textContent = "正在刷新本机用量…";
   let result;
@@ -73,10 +74,15 @@ async function load() {
     showRank({rank_error: "正在读取名次…"});
     void loadRank(current);
   }
-  $("#sync-success").textContent = data.sync?.last_success_at ? `上次成功：${data.sync.last_success_at}` : "尚未成功同步";
-  $("#sync-error").textContent = data.sync?.last_error || "自动同步每 6 小时运行；登录和错过任务时补跑";
+  const mode = {task: "计划任务 · 每 6 小时同步", login: "登录启动 · 每 6 小时同步，失败自动重试", manual: "未启用自动同步，可手动运行 tokenfleet sync"};
+  $("#sync-error").textContent = [mode[data.sync?.mode] || "自动同步状态待确认", data.sync?.last_error].filter(Boolean).join(" · ");
   const skipped = Object.values(data.sync?.skipped_records || {}).reduce((sum, value) => sum + value, 0);
   $("#sync-skipped").textContent = [skipped ? `本轮跳过 ${skipped} 条无法确认完整用量的记录，正常记录仍计入` : "", data.sync?.omitted_buckets ? `上次同步有 ${data.sync.omitted_buckets} 项用量只保留在本机（模型名是文件路径或服务器拒收）` : ""].filter(Boolean).join("；");
+  showHealth(data.sync || {});
+  if (data.sync?.connected && !checkedAutomatically) {
+    checkedAutomatically = true;
+    void checkVersion();
+  }
   bars($("#tools"), data.week.tools);
   bars($("#models"), data.week.models);
   $("#experimental").checked = data.experimental.enabled;
@@ -85,6 +91,11 @@ async function load() {
   $("#cursor-delete").disabled = !data.cursor.imported;
   $("#status").textContent = data.privacy;
 }
+
+$("#annual").addEventListener("click", () => run(async () => {
+  const response = await fetch("/api/annual", {method:"POST", headers:{...actionHeaders, "Content-Type":"application/json"}, body:"{}"});
+  if (!response.ok) throw new Error((await response.json()).error || "年度报告暂时不可用");
+}));
 
 let deviceCodeExpiry = 0;
 let deviceCodeTimer;
@@ -156,4 +167,148 @@ $("#refresh").addEventListener("click", () => run(load));
 $("#experimental").addEventListener("change", (event) => run(() => setExperimental(event.target.checked)));
 $("#cursor-import").addEventListener("click", () => run(importCursor));
 $("#cursor-delete").addEventListener("click", () => run(deleteCursor));
+
+
+function showHealth(sync) {
+  const value = sync.pending;
+  $("#pending").textContent = Number.isInteger(value) ? "待上传日汇总 " + value + " 条" : "暂无可比对的同步回执";
+  const labels = {missing:"未发现数据源", missing_db:"未发现数据库", missing_import:"尚未导入",
+    disabled:"已关闭", unreadable:"无法读取", missing_table:"数据表待适配", ok:"已计入", incomplete_history_base:"历史不完整", unreadable_db:"无法读取",
+    schema_mismatch:"格式待适配", missing_valid_rows:"暂无有效用量", discovered_no_usage:"暂无有效用量"};
+  const fragment = document.createDocumentFragment();
+  for (const [name,n] of Object.entries(sync.records || {})) {
+    const status = sync.sources?.[name];
+    const skipped = sync.skipped_records?.[name] || 0;
+    if (!n && !skipped && !["Codex","Claude Code"].includes(name) &&
+        ["disabled","missing_db","missing","missing_import",undefined].includes(status)) continue;
+    const item = document.createElement("span");
+    const text = labels[status] || status || (n ? "已计入" : "暂无记录");
+    item.textContent = name + " · " + text + (n ? " " + n + " 条" : "") + (skipped ? " · 跳过 " + skipped : "");
+    if (!n && !skipped && [undefined,"disabled","missing_db","missing","missing_import"].includes(status)) {
+      item.className = "inactive";
+    } else if (!n || skipped || (status && status !== "ok")) item.className = "attention";
+    fragment.append(item);
+  }
+  if (sync.model_hints?.length) {
+    const hint = document.createElement("span");
+    hint.className = "inactive";
+    hint.textContent = "未确认型号 · 仅本机提示 " + sync.model_hints.join("、");
+    fragment.append(hint);
+  }
+  $("#health-sources").replaceChildren(fragment);
+  const showTime = stamp => new Date(stamp).toLocaleString("zh-CN");
+  $("#sync-success").textContent = [sync.last_attempt_at ? "最近尝试 " + showTime(sync.last_attempt_at) : "暂无尝试",
+    sync.last_success_at ? "上次确认 " + showTime(sync.last_success_at) : "尚无服务器确认"].join(" · ");
+}
+
+async function privateAction(name) {
+  const res = await fetch("/api/" + name, {method:"POST",cache:"no-store",
+    headers:{...actionHeaders, "Content-Type":"application/json"}, body:"{}"});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "未完成操作");
+  return data;
+}
+
+function table(labels, rows) {
+  const el = document.createElement("table");
+  const title = el.createTHead().insertRow();
+  for (const name of labels) {
+    const header = document.createElement("th");
+    header.textContent = name;
+    title.append(header);
+  }
+  const body = el.createTBody();
+  for (const cells of rows) {
+    const row = body.insertRow();
+    for (const text of cells) row.insertCell().textContent = text;
+  }
+  return el;
+}
+
+const personal = $("#personal-content");
+const number = v => v == null ? "—" : BigInt(v).toLocaleString("zh-CN");
+function renderPersonal(data) {
+  const line = text => { const p = document.createElement("p"); p.textContent = text; return p; };
+  const latest = row => !row.active ? "已停用" : row.last_upload ? new Date(row.last_upload).toLocaleString("zh-CN") : "暂无上传";
+  const prior = BigInt(data.prior_week);
+  const pct = prior > 0n ? (Number((BigInt(data.week) - prior) * 1000n / prior) / 10) + "%" : "无同期基数";
+  const growth = data.fastest_model ? data.fastest_model + "  +" + number(data.gain) : "暂无增长";
+  personal.replaceChildren(
+    line("有记录的起始日 " + (data.first_day || "—") + " · 统计截至 " + data.through),
+    table(["设备","今日","近 30 天","今年累计","上次上传"],data.devices.map(d =>
+      [d.label + (d.current ? "（本机）" : ""),number(d.today),number(d.last30),number(d.year),latest(d)])),
+    line("本周 " + number(data.week) + " · 上周同期 " + number(data.prior_week) + " · 变化 " + pct),
+    line("本周用量增加最多的模型  " + growth),
+    line("近 30 天日均 " + number(data.daily_average) + " · 活跃 " + data.active_days + " 天 · 缓存占比 " +
+      (data.cache_tenths == null ? "—" : data.cache_tenths/10 + "%")),
+    line("今年累计 " + number(data.year) + " · 去年全年已记录 " + number(data.prior_year)),
+    table(["月份","今年","去年"],data.months.map(m => [m.month + " 月", number(m.current), number(m.previous)])));
+}
+
+let personalRequest = 0;
+function clearPersonal() {
+  personalRequest++;
+  personal.replaceChildren();
+  $("#personal").textContent = "查看本人明细";
+}
+window.addEventListener("pagehide",clearPersonal);
+$("#personal").addEventListener("click",async () => {
+  if (personal.hasChildNodes()) { clearPersonal(); return; }
+  const id = ++personalRequest;
+  personal.textContent = "正在读取…";
+  $("#personal").textContent = "收起明细";
+  try {
+    const data = await privateAction("personal");
+    if (id === personalRequest) renderPersonal(data);
+  } catch (e) {
+    if (id === personalRequest) { personal.textContent = e.message; }
+  }
+});
+$("#check").addEventListener("click", () => run(load));
+$("#sync-now").addEventListener("click", async () => {
+  const button = $("#sync-now");
+  button.disabled = true;
+  clearPersonal();
+  button.textContent = "同步中…";
+  $("#sync-message").textContent = "";
+  try {
+    const result = await privateAction("sync");
+    await load();
+    const note = result.acknowledged ? "已确认 " + result.acknowledged + " 条日汇总" : "本轮没有可上传的日汇总";
+    $("#sync-message").textContent = note + (result.omitted ? "，跳过 " + result.omitted + " 条" : "");
+  } catch (e) {
+    try { await load(); } catch (_) {}
+    $("#sync-message").textContent = e.message;
+  }
+  finally { button.disabled = false; button.textContent = "立即同步"; }
+});
+let checkedAutomatically = false;
 load().catch((error) => { $("#status").textContent = error.message; });
+
+let sourceVersion;
+async function checkVersion() {
+  sourceVersion = null;
+  $("#upgrade").hidden = true;
+  $("#version-check").disabled = true;
+  try {
+    const v = await privateAction("version");
+    if (typeof v.available !== "boolean") throw new Error("未获取到正式版本");
+    sourceVersion = v;
+    $("#version").textContent = "当前版本 " + v.current + (v.available ? " · 可升级到 " + v.version : " · 已是最新版本");
+    $("#upgrade").hidden = !v.available;
+  } catch (error) { $("#version").textContent = error.message; }
+  finally { $("#version-check").disabled = false; }
+}
+$("#version-check").addEventListener("click",checkVersion);
+$("#upgrade").addEventListener("click",async () => {
+  const v = sourceVersion;
+  if (!v?.available || !window.confirm("请先核对官方发布的完整提交号。\n" + v.commit + "\n确认升级到 " + v.version + "？将关闭本机页面进程并保留用量和连接。")) return;
+  $("#upgrade").disabled = true;
+  try {
+    const res = await fetch("/api/upgrade",{method:"POST",headers:{...actionHeaders,"Content-Type":"application/json"},
+      body:JSON.stringify({version:v.version,commit:v.commit})});
+    const body = await res.json();
+    if (!res.ok || !body.started) throw new Error(body.error || "升级未开始");
+    $("#version").textContent = "升级助手已启动。请在新页面检查版本。";
+  } catch (error) { $("#version").textContent = error.message; $("#upgrade").disabled = false; }
+});

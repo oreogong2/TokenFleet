@@ -321,7 +321,14 @@ class DeviceStatusUpdate(StrictModel):
     is_active: Annotated[bool, Field(strict=True)]
 
 
+class DeepSeekPeak(StrictModel):
+    input_tokens: Annotated[int, Field(strict=True, ge=0, le=TOKEN_MAX)]
+    output_tokens: Annotated[int, Field(strict=True, ge=0, le=TOKEN_MAX)]
+    cache_read_tokens: Annotated[int, Field(strict=True, ge=0, le=TOKEN_MAX)]
+
+
 class UsageBucket(StrictModel):
+    deepseek_peak: DeepSeekPeak | None = None
     date: date
     timezone: Annotated[str, Field(min_length=1, max_length=64)]
     tool: Trimmed128
@@ -364,6 +371,14 @@ class UsageBucket(StrictModel):
 
     @model_validator(mode="after")
     def tombstone_is_exact_and_zero(self) -> "UsageBucket":
+        if self.deepseek_peak is not None:
+            from .deepseek import FIRST_DAY, LAST_DAY, MODELS, has_peak
+            if (self.model.lower() not in MODELS or self.timezone != "Asia/Shanghai"
+                    or self.deleted or self.completeness != "exact"
+                    or not FIRST_DAY <= self.date <= LAST_DAY
+                    or any(value > getattr(self, field) or (value and not has_peak(self.date))
+                           for field, value in self.deepseek_peak.model_dump().items())):
+                raise ValueError("invalid daily peak counters")
         if self.deleted and (
             self.completeness != "exact"
             or self.input_tokens != 0
@@ -546,7 +561,7 @@ class UsageDashboardResponse(StrictModel):
     timezone_warning: str | None
 
 
-PublicPeriod = Literal["today", "yesterday", "3d", "7d", "30d", "90d", "365d", "all"]
+PublicPeriod = Literal["today", "yesterday", "3d", "7d", "30d", "90d", "365d", "all", "year", "last_year"]
 PublicMetric = Literal["tokens", "norm", "cost"]
 
 

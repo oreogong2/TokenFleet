@@ -253,6 +253,10 @@ def period_bounds(
     organization: Organization, period: PublicPeriod
 ) -> tuple[date | None, date]:
     today = utcnow().astimezone(ZoneInfo(organization.default_timezone)).date()
+    if period == "year":
+        return date(today.year, 1, 1), today
+    if period == "last_year":
+        return date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)
     if period == "all":
         return None, today
     if period == "yesterday":

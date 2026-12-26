@@ -247,11 +247,18 @@ actor TeamSyncService {
         }
     }
 
-    func fetchCommunityRank(
-        serverURL rawServerURL: String,
-        recoverLocalReadFailure: Bool = false,
-        now: Date = Date()
-    ) async throws -> TeamSyncCommunityRank {
+    func fetchPersonalOverview(serverURL: String) async throws -> PersonalOverview {
+        let (data, _, _, _) = try await memberRead(serverURL, personal: true, now: Date())
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let value = try? decoder.decode(PersonalOverview.self, from: data),
+              value.devices.filter({ $0.current }).count == 1,
+              value.months.count == 12 else { throw TeamSyncProtocolError.invalidCommunityRankResponse }
+        return value
+    }
+
+    private func memberRead(_ rawServerURL: String, personal: Bool, now: Date) async throws
+        -> (Data, TeamSyncPersistentState, TeamSyncPersistentState, UInt64) {
         guard credentialStore.isAvailable else {
             throw TeamSyncProtocolError.secureCredentialStorageUnavailable
         }
@@ -289,7 +296,7 @@ actor TeamSyncService {
             deviceSecret: deviceSecret,
             timestamp: Int(now.timeIntervalSince1970),
             nonce: UUID().uuidString.lowercased(),
-            machineFingerprint: state.machineFingerprint
+            machineFingerprint: state.machineFingerprint, personalOverview: personal
         )
         let response: TeamSyncHTTPResponse
         do {
@@ -310,9 +317,18 @@ actor TeamSyncService {
         guard (200...299).contains(response.statusCode) else {
             throw TeamSyncProtocolError.httpStatus(response.statusCode)
         }
+        return (response.data, state, currentState, epoch)
+    }
+
+    func fetchCommunityRank(
+        serverURL rawServerURL: String,
+        recoverLocalReadFailure: Bool = false,
+        now: Date = Date()
+    ) async throws -> TeamSyncCommunityRank {
+        let (bytes, state, currentState, epoch) = try await memberRead(rawServerURL, personal: false, now: now)
         guard let rank = try? JSONDecoder().decode(
             TeamSyncCommunityRank.self,
-            from: response.data
+            from: bytes
         ), rank.isValid else {
             throw TeamSyncProtocolError.invalidCommunityRankResponse
         }
@@ -508,6 +524,7 @@ actor TeamSyncService {
         snapshot: UsageSnapshot,
         serverURL rawServerURL: String,
         force: Bool = false,
+        networkRestored: Bool = false,
         now: Date = Date()
     ) async throws -> TeamSyncPersistentState {
         let operation = try beginOperation()
@@ -545,9 +562,11 @@ actor TeamSyncService {
             state.nextAttemptAt = nil
             state.lastError = nil
         }
-        if !force, let nextAttemptAt = state.nextAttemptAt, nextAttemptAt > now {
+        let retryOffline = networkRestored && state.lastFailureWasOffline == true
+        if !force, !retryOffline, let nextAttemptAt = state.nextAttemptAt, nextAttemptAt > now {
             return state
         }
+        state.lastAttemptAt = now
 
         do {
             guard let deviceSecret = try credentialStore.loadDeviceSecret(
@@ -558,6 +577,8 @@ actor TeamSyncService {
             }
             let bucketBuild = try TeamSyncProtocol.dailyBucketBuild(snapshot: snapshot)
             state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
+            // Content hashes include the key. A correction bypasses the wait.
+            var deferred = [String: Date]()
             var pending: [(bucket: TeamSyncDailyBucket, hash: String)] = []
             for bucket in bucketBuild.buckets {
                 if let earliest = state.uploadNotBeforeDate, bucket.date < earliest { continue }
@@ -568,14 +589,38 @@ actor TeamSyncService {
                     continue
                 }
                 let hash = try TeamSyncProtocol.contentHash(for: bucket)
-                if force || state.syncedBucketHashes[bucket.naturalKey] != hash {
+                if let deadline = state.rejectedUntil[hash] {
+                    deferred[hash] = deadline
+                    if !force, deadline > now, deadline.timeIntervalSince(now) <= 900 {
+                        state.lastOmittedIncompleteBucketCount += 1
+                        continue
+                    }
+                }
+                if force || deferred[hash] != nil || state.syncedBucketHashes[bucket.naturalKey] != hash {
                     pending.append((bucket, hash))
                 }
             }
+            state.rejectedUntil = deferred
             // v1 has no reliable proof that a missing tool/model/source means
             // deletion rather than a temporarily unavailable collector. Keep
             // all absent natural keys in the local ledger and never synthesize
             // a tombstone, including during force sync.
+            if pending.isEmpty {
+                // A local check cannot clear a rejection while the same content
+                // is waiting. Transport failures have their own retry deadline.
+                let waitingForValidation = !deferred.isEmpty && state.nextAttemptAt == nil
+                    && state.lastFailureWasOffline != true
+                if !waitingForValidation {
+                    state.lastError = nil
+                    state.failureCount = 0
+                }
+                state.lastFailureWasOffline = nil
+                state.nextAttemptAt = nil
+                try ensureOperation(operation)
+                try stateStore.save(state)
+                return state
+            }
+            var acknowledgedCount = 0
             let generatedAt = TeamSyncProtocol.generatedAt(now)
             for chunkStart in stride(
                 from: 0,
@@ -631,6 +676,9 @@ actor TeamSyncService {
                         let rejected = Self.rejectedBucketIndices(response.data, count: chunk.count)
                         if !rejected.isEmpty {
                             validationRetries += 1
+                            for index in rejected {
+                                state.rejectedUntil[chunk[index].hash] = now.addingTimeInterval(900)
+                            }
                             state.lastOmittedIncompleteBucketCount += rejected.count
                             chunk = chunk.enumerated().filter { !rejected.contains($0.offset) }.map(\.element)
                             continue
@@ -653,8 +701,11 @@ actor TeamSyncService {
                 // ledger. Healthy rows are committed only after a valid receipt.
                 guard let ingestResponse = acknowledged else { continue }
                 var committedState = state
+                committedState.lastSyncAt = now
+                acknowledgedCount += chunk.count
                 committedState.lastLedgerVersion = ingestResponse.ledgerVersion
                 for item in chunk {
+                    committedState.rejectedUntil.removeValue(forKey: item.hash)
                     committedState.syncedBucketHashes[item.bucket.naturalKey] = item.hash
                 }
                 try ensureOperation(operation)
@@ -662,7 +713,8 @@ actor TeamSyncService {
                 state = committedState
             }
 
-            state.lastSyncAt = now
+            guard acknowledgedCount > 0 else { throw TeamSyncProtocolError.allBucketsRejected }
+            state.lastFailureWasOffline = nil
             state.lastError = nil
             state.failureCount = 0
             state.nextAttemptAt = nil
@@ -678,6 +730,17 @@ actor TeamSyncService {
                 throw protocolError
             }
             state.lastError = protocolError.localizedDescription
+            state.lastFailureWasOffline = protocolError == .networkUnavailable
+            if protocolError == .allBucketsRejected {
+                // Validation failures are scoped to the rejected hashes.
+                // Schedule the normal check without blocking unrelated new rows.
+                state.nextAttemptAt = nil
+                state.failureCount = 1
+                state.automaticRetryStopped = false
+                state.terminalReason = nil
+                try stateStore.save(state)
+                throw protocolError
+            }
             state.failureCount += 1
             if shouldRetry(protocolError) {
                 state.automaticRetryStopped = false

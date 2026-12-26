@@ -61,7 +61,7 @@ test("annual URLs, both public reads and poster retain the rolling period", asyn
   await api.prices();
   assert.match(reads[0], /priced-leaderboard\?period=365d&metric=cost&tool=Gemini\+CLI&model=gemini-4-neon/);
   assert.match(reads[1], /priced-members\/one\?period=365d&metric=cost/);
-  assert.equal(reads[2], "/api/v1/public/price-catalog?include_gemini=1&include_cursor=1");
+  assert.equal(reads[2], "/api/v1/public/price-catalog?include_gemini=1&include_cursor=1&include_beta19=1");
   const focus = normalizePublicMemberDetail({ public_id: "one", nickname: "A", rank: 1,
     totals: {input_tokens: "100", priced_tokens: "45", unpriced: true, priced_costs_microunits: {USD: "1230000"}} });
   const poster = buildCommunityPosterModel({ filters, focus, leaderboard: { participants: [focus] },
@@ -93,4 +93,48 @@ test("dense annual series uses one keyboard control and never fabricates missing
   assert.match(html, /2026-12-31/);
   assert.equal(html.includes('tabindex="0"'), false);
   assert.match(publicTrend([daily[0], daily[1], daily[364]], "norm"), /points="18\.0,[^ ]+ 20\.2,/);
+});
+
+import { yearSummary, yearReport } from "../community-year.js";
+
+test("calendar report includes leap day, sparse months and exact large totals", () => {
+  const person = normalizePublicMemberDetail({
+    public_id:"pilot", nickname:"pilot", start_date:"2024-01-01", end_date:"2024-12-31",
+    totals:{input_tokens:"9007199254740993",cache_read_tokens:"5"},
+    daily_trend:[
+      {date:"2024-02-29", totals:{input_tokens:"9007199254740993"}},
+      {date:"2024-04-02", totals:{input_tokens:"0"}},
+      {date:"2024-12-31", totals:{cache_read_tokens:"5"}},
+    ],
+  });
+  const summary = yearSummary(person);
+  assert.equal(summary.months[1],9007199254740993n);
+  assert.equal(summary.months[11],5n);
+  assert.equal(summary.active,2);
+  assert.equal(summary.peak.date,"2024-02-29");
+  assert.ok(!yearReport(person,"last_year",false,String).includes("share-year"));
+  assert.equal(yearSummary({...person,totalTokens:"0"}),null);
+  assert.equal(yearSummary({...person,dailyTrend:person.dailyTrend.concat(person.dailyTrend[1])}),null);
+  assert.equal(yearSummary({...person,startDate:"2023-12-31"}),null);
+  for (const period of ["year","last_year"]) {
+    const route = parseCommunityRoute(new URL(communityHref({
+      kind:"profile",publicId:"pilot",filters:{period}}),"https://team.example"));
+    assert.equal(route.filters.period,period);
+  }
+});
+
+import { sourceCommand } from "../community-install.js";
+test("install commands use full pins, stop on failure, and never interpolate unusual origins", () => {
+  const release = {version:"0.1.0-beta.19",commit:"a".repeat(40)};
+  for (const windows of [false,true]) {
+    const code = sourceCommand(release, "https://community.example.com", windows);
+    assert.ok(code.includes("https://github.com/oreogong2/TokenFleet.git"));
+    assert.equal(code.split(release.commit).length,3);
+    assert.ok(code.indexOf("rev-parse HEAD") < code.indexOf(windows ? "install.ps1" : "install_from_source.sh"));
+    assert.ok(code.includes(windows ? "$LASTEXITCODE" : "&&"));
+    for (const origin of ["http://example.com","https://example.com/a","https://example.com;","https://user@example.com"]) {
+      assert.throws(() => sourceCommand(release, origin, windows));
+    }
+    assert.throws(() => sourceCommand({...release,commit:"HEAD"}, "https://community.example.com", windows));
+  }
 });

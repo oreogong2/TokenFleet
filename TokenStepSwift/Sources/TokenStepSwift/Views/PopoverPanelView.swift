@@ -37,6 +37,16 @@ struct PopoverPanelView: View {
                 .font(.caption.weight(.bold)).foregroundStyle(.orange)
                 .padding(.horizontal, 18).padding(.vertical, 8)
             }
+            if appState.settings.teamSyncEnabled, let state = appState.teamSyncState,
+               state.failureCount > 0, !state.automaticRetryStopped, let retry = state.nextAttemptAt {
+                HStack {
+                    Text(L("社群同步待重试")) + Text(" · ") + Text(retry, style: .time)
+                    Spacer()
+                    Button(L("立即同步")) { appState.syncTeamUsage(force: true) }
+                        .disabled(appState.isTeamSyncing)
+                }
+                .font(.caption).foregroundStyle(.orange).padding(.horizontal, 18)
+            }
             if appState.hasUsageSnapshot {
                 PopoverTodayRingCard()
             } else if appState.isLoadingSnapshot || appState.isRefreshing {

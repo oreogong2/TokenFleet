@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -39,7 +41,7 @@ from .protocol import (
     signed_headers,
     validate_ingest_response,
 )
-from .state import ClientState, StateStore
+from .state import ClientState, StateStore, atomic_write
 from .machine_identity import current_machine_fingerprint
 from datetime import datetime, timezone
 from .settings import ClientSettings, SettingsStore
@@ -82,6 +84,11 @@ class SyncSummary:
     unchanged: int
     ledger_version: int
     generated_at: str
+    omitted: int = 0
+
+
+class AllRejected(ProtocolError):
+    """The server did not acknowledge any submitted row."""
 
 
 class TokenFleetClient:
@@ -175,14 +182,17 @@ class TokenFleetClient:
             status = error.status if isinstance(error, NetworkError) else None
             state.last_sync_error = state.last_sync_error if state.reconnect_required else (
                 f"同步失败（HTTP {status}），请检查连接状态" if status in (401, 403)
-                else "同步暂未成功，计划任务会重试；可运行 tokenfleet sync"
+                else "同步暂未成功，可运行 tokenfleet sync 重试"
             )
+            if isinstance(error, AllRejected):
+                state.last_sync_error = "本次上传全部被拒，尚未收到有效回执。"
             self.state_store.save(state)
             raise
         state = self.state_store.load()
         state.last_sync_attempt_at = summary.generated_at
-        state.last_sync_error = None
-        state.consecutive_sync_failures = 0
+        if summary.buckets:
+            state.last_sync_error = None
+            state.consecutive_sync_failures = 0
         self.state_store.save(state)
         return summary
 
@@ -204,14 +214,14 @@ class TokenFleetClient:
             buckets_to_upload.append(bucket)
         if not buckets_to_upload:
             state = self.state_store.load()
-            state.last_sync_at = generated
             state.last_bucket_count = 0
             state.last_uploaded_tokens = 0
             state.last_omitted_bucket_count = omitted_count
             self.state_store.save(state)
-            return SyncSummary(0, 0, 0, 0, 0, 0, generated)
+            return SyncSummary(0, 0, 0, 0, 0, 0, generated, omitted_count)
 
         totals = {"created": 0, "updated": 0, "unchanged": 0, "ledger_version": 0}
+        accepted = []
         acknowledged_count = 0
         acknowledged_tokens = 0
         chunks = self._chunks(buckets_to_upload, generated=generated)
@@ -252,6 +262,7 @@ class TokenFleetClient:
                 break
             if validated is None:
                 continue
+            accepted.extend(buckets)
             acknowledged_count += len(buckets)
             acknowledged_tokens += sum(sum(bucket[field] for field in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")) for bucket in buckets)
             for field in ("created", "updated", "unchanged"):
@@ -261,11 +272,23 @@ class TokenFleetClient:
             )
 
         state = self.state_store.load()
+        if not acknowledged_count:
+            state.last_bucket_count = 0
+            state.last_uploaded_tokens = 0
+            state.last_omitted_bucket_count = omitted_count
+            self.state_store.save(state)
+            raise AllRejected("服务器未确认本轮的任何日汇总，请检查后重试")
         state.last_sync_at = generated
         state.last_bucket_count = acknowledged_count
         state.last_uploaded_tokens = acknowledged_tokens
         state.last_omitted_bucket_count = omitted_count
         self.state_store.save(state)
+        try:
+            atomic_write(self.state_store.path.with_name("sync-receipts.json"), canonical_json({
+                "at": generated, "accepted": [self._receipt(state, b) for b in accepted]
+            }))
+        except RuntimeError:
+            pass  # Diagnostic receipts must not invalidate a successful upload.
         return SyncSummary(
             buckets=acknowledged_count,
             total_tokens=acknowledged_tokens,
@@ -273,7 +296,7 @@ class TokenFleetClient:
             updated=totals["updated"],
             unchanged=totals["unchanged"],
             ledger_version=totals["ledger_version"],
-            generated_at=generated,
+            generated_at=generated, omitted=omitted_count,
         )
 
     @staticmethod
@@ -314,6 +337,65 @@ class TokenFleetClient:
     def rank_url(self) -> str:
         credential = self._credential_for_pinned_origin()
         return credential.server_origin + PUBLIC_RANK_PATH
+
+    def source_release(self) -> dict[str, Any]:
+        from .source_upgrade import check_pin
+        data = self.transport.get(self.community_origin + "/desktop-release.json", headers={}, expected_status=200)
+        return check_pin(data, APP_VERSION)
+
+    def personal_overview(self) -> dict[str, Any]:
+        credential = self._credential_for_pinned_origin()
+        path = "/api/v1/devices/me/overview"
+        headers = signed_headers(device_id=credential.device_id, device_secret=credential.device_secret,
+                                 body=b"", path=path, method="GET",
+                                 machine_fingerprint=self.state_store.load().machine_fingerprint)
+        headers.pop("Content-Type", None)
+        result = self._machine_request(lambda: self.transport.get(
+            credential.server_origin + path, headers=headers, expected_status=200))
+        if (not isinstance(result, dict) or not isinstance(result.get("devices"), list)
+                or any(not isinstance(row, dict) for row in result["devices"])
+                or sum(row.get("current") is True for row in result["devices"]) != 1
+                or not isinstance(result.get("months"), list) or len(result["months"]) != 12):
+            raise ProtocolError("个人统计暂不可用")
+        return result
+
+    def _receipt(self, state: ClientState, bucket: dict[str, Any]) -> str:
+        return hashlib.sha256(canonical_json([state.device_public_id, bucket])).hexdigest()
+
+    def pending_count(self, buckets: list[dict[str, Any]]) -> int | None:
+        state = self.state_store.load()
+        if state.reconnect_required:
+            return None
+        eligible = [b for b in buckets if b["date"] >= (state.upload_not_before_date or "")
+                    and redact_model_path(b["model"]) != LOCAL_PATH_MODEL]
+        if not eligible:
+            return 0
+        if not state.last_sync_at:
+            return None
+        try:
+            data = json.loads(self.state_store.path.with_name("sync-receipts.json").read_bytes())
+            if not isinstance(data, dict) or data.get("at") != state.last_sync_at or not isinstance(data.get("accepted"), list):
+                return None
+            accepted = set(data["accepted"])
+        except (OSError, TypeError, ValueError):
+            return None
+        return sum(self._receipt(state, b) not in accepted for b in eligible)
+
+    def annual_url(self) -> str:
+        credential = self._credential_for_pinned_origin()
+        path = "/api/v1/devices/me/community-share-grants"
+        body = b"{}"
+        headers = signed_headers(device_id=credential.device_id, device_secret=credential.device_secret,
+                                 body=body, path=path, machine_fingerprint=self.state_store.load().machine_fingerprint)
+        result = self._machine_request(lambda: self.transport.post_bytes(
+            credential.server_origin + path, body, headers=headers, expected_status=201))
+        if not isinstance(result, dict):
+            raise ProtocolError("年度报告暂时不可用")
+        member, grant = result.get("public_id"), result.get("grant")
+        if (not isinstance(member, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", member)
+                or not isinstance(grant, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", grant)):
+            raise ProtocolError("年度报告暂时不可用")
+        return f"{credential.server_origin}/rank#/rank/p/{member}?period=year&share_grant={grant}"
 
     def community_rank(self) -> dict[str, Any]:
         credential = self._credential_for_pinned_origin()

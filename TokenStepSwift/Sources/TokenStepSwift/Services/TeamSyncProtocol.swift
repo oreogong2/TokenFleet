@@ -3,7 +3,7 @@ import Foundation
 
 enum TeamSyncProtocolConfiguration {
     static let schemaVersion = 1
-    static let collectorVersion = "0.2.7"
+    static let collectorVersion = "0.2.8"
     static let additionalDevicePath = "/api/v1/devices/me/enrollment-tokens"
     static let enrollmentPath = "/api/v1/devices/enroll"
     static let dailyUsagePath = "/api/v1/usage/daily"
@@ -603,6 +603,7 @@ struct TeamSyncDailyBucket: Codable, Equatable {
     var outputTokens: Int
     var cacheReadTokens: Int
     var cacheWriteTokens: Int
+    var deepseekPeak: DeepSeekPeak?
     var completeness: String
     /// Optional on the wire. Its absence decodes as `false`, preserving the v1
     /// upsert payload. A `true` value is a zero-valued deletion tombstone.
@@ -618,6 +619,7 @@ struct TeamSyncDailyBucket: Codable, Equatable {
         case outputTokens = "output_tokens"
         case cacheReadTokens = "cache_read_tokens"
         case cacheWriteTokens = "cache_write_tokens"
+        case deepseekPeak = "deepseek_peak"
         case completeness
         case deleted
     }
@@ -632,6 +634,7 @@ struct TeamSyncDailyBucket: Codable, Equatable {
         outputTokens: Int,
         cacheReadTokens: Int,
         cacheWriteTokens: Int,
+        deepseekPeak: DeepSeekPeak? = nil,
         completeness: String = TeamSyncProtocolConfiguration.exactCompleteness,
         deleted: Bool = false
     ) {
@@ -643,6 +646,7 @@ struct TeamSyncDailyBucket: Codable, Equatable {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cacheReadTokens = cacheReadTokens
+        self.deepseekPeak = deepseekPeak
         self.cacheWriteTokens = cacheWriteTokens
         self.completeness = completeness
         self.deleted = deleted
@@ -659,6 +663,7 @@ struct TeamSyncDailyBucket: Codable, Equatable {
         inputTokens = try container.decode(Int.self, forKey: .inputTokens)
         outputTokens = try container.decode(Int.self, forKey: .outputTokens)
         cacheReadTokens = try container.decode(Int.self, forKey: .cacheReadTokens)
+        deepseekPeak = try container.decodeIfPresent(DeepSeekPeak.self, forKey: .deepseekPeak)
         cacheWriteTokens = try container.decode(Int.self, forKey: .cacheWriteTokens)
         completeness = try container.decodeIfPresent(String.self, forKey: .completeness)
             ?? TeamSyncProtocolConfiguration.exactCompleteness
@@ -675,6 +680,7 @@ struct TeamSyncDailyBucket: Codable, Equatable {
         try container.encode(inputTokens, forKey: .inputTokens)
         try container.encode(outputTokens, forKey: .outputTokens)
         try container.encode(cacheReadTokens, forKey: .cacheReadTokens)
+        try container.encodeIfPresent(deepseekPeak, forKey: .deepseekPeak)
         try container.encode(cacheWriteTokens, forKey: .cacheWriteTokens)
         try container.encode(completeness, forKey: .completeness)
         if deleted {
@@ -745,6 +751,7 @@ enum TeamSyncProtocolError: LocalizedError, Equatable {
     case communityServerUnavailable
     case enrollmentTokenRequired
     case invalidEnrollmentResponse
+    case allBucketsRejected
     case invalidIngestResponse
     case invalidCommunityRankResponse
     case invalidCommunityShareGrantResponse
@@ -776,6 +783,8 @@ enum TeamSyncProtocolError: LocalizedError, Equatable {
             return L("请输入一次性注册码。")
         case .invalidEnrollmentResponse:
             return L("社群榜服务器返回了无效的注册信息。")
+        case .allBucketsRejected:
+            return L("本次上传全部被拒，尚未收到有效回执。")
         case .invalidIngestResponse:
             return L("社群榜服务器未确认完整接收本次日汇总，稍后会自动重试。")
         case .invalidCommunityRankResponse:
@@ -856,7 +865,7 @@ enum TeamSyncProtocol {
         serverURL rawValue: String,
         isEnrolled: Bool,
         isScreenshotRendering: Bool,
-        grant: String
+        grant: String, annualMember: String? = nil
     ) -> URL? {
         guard TeamSyncCommunityShareGrant.isValidGrant(grant),
               let base = publicLeaderboardURL(
@@ -868,7 +877,12 @@ enum TeamSyncProtocol {
         else {
             return nil
         }
-        components.percentEncodedFragment = "/rank?share_grant=\(grant)"
+        if let annualMember {
+            guard UUID(uuidString: annualMember) != nil else { return nil }
+            components.percentEncodedFragment = "/rank/p/\(annualMember)?period=year&share_grant=\(grant)"
+        } else {
+            components.percentEncodedFragment = "/rank?share_grant=\(grant)"
+        }
         return components.url
     }
 
@@ -977,12 +991,14 @@ enum TeamSyncProtocol {
         deviceSecret: String,
         timestamp: Int,
         nonce: String,
-        machineFingerprint: String? = nil
+        machineFingerprint: String? = nil,
+        personalOverview: Bool = false
     ) throws -> URLRequest {
         let serverURL = try normalizedServerURL(rawServerURL)
+        let path = personalOverview ? "/api/v1/devices/me/overview" : TeamSyncProtocolConfiguration.communityRankPath
         let endpoint = try endpointURL(
             serverURL: serverURL,
-            path: TeamSyncProtocolConfiguration.communityRankPath
+            path: path
         )
         let headers = signedHeaders(
             deviceID: deviceID,
@@ -990,7 +1006,7 @@ enum TeamSyncProtocol {
             timestamp: timestamp,
             nonce: nonce,
             method: "GET",
-            path: TeamSyncProtocolConfiguration.communityRankPath,
+            path: path,
             body: Data(),
             machineFingerprint: machineFingerprint
         )
@@ -1208,7 +1224,8 @@ enum TeamSyncProtocol {
                     inputTokens: atomic.inputTokens,
                     outputTokens: atomic.outputTokens,
                     cacheReadTokens: atomic.cacheReadTokens,
-                    cacheWriteTokens: atomic.cacheWriteTokens
+                    cacheWriteTokens: atomic.cacheWriteTokens,
+                    deepseekPeak: DeepSeekPeak.models.contains(atomic.model.lowercased()) ? atomic.deepseekPeak : nil
                 )
                 do {
                     try validate(bucket: bucket)
@@ -1282,6 +1299,16 @@ enum TeamSyncProtocol {
               bucket.completeness == TeamSyncProtocolConfiguration.exactCompleteness
         else {
             throw TeamSyncProtocolError.invalidBucket
+        }
+        if let peak = bucket.deepseekPeak {
+            guard DeepSeekPeak.models.contains(bucket.model.lowercased()),
+                  bucket.timezone == "Asia/Shanghai",
+                  let workday = DeepSeekPeak.isPeak(day: bucket.date, hour: 10),
+                  peak.input >= 0, peak.input <= bucket.inputTokens,
+                  peak.output >= 0, peak.output <= bucket.outputTokens,
+                  peak.read >= 0, peak.read <= bucket.cacheReadTokens,
+                  workday || (peak.input == 0 && peak.output == 0 && peak.read == 0)
+            else { throw TeamSyncProtocolError.invalidBucket }
         }
         let counts = [
             bucket.inputTokens,

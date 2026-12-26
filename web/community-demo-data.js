@@ -312,6 +312,28 @@ export function createCommunityDemoApi({ empty = false, locationRef = globalThis
         error.status = 404;
         throw error;
       }
+      if (["year","last_year"].includes(filters.period)) {
+        const year = filters.period === "year" ? "2026" : "2025";
+        const detail = detailFor(record, "tokens");
+        detail.start_date = year + "-01-01";
+        detail.end_date = year + (year === "2026" ? "-12-13" : "-12-31");
+        detail.daily_trend = [];
+        const weights = [2,4,3,6,7,5,8,10,6,11,14,9];
+        const sum = BigInt(weights.reduce((a,b) => a+b));
+        const fields = ["input_tokens","output_tokens","cache_read_tokens","cache_write_tokens"];
+        let offset = 0n;
+        for (const [i,w] of weights.entries()) {
+          const next = offset + BigInt(w);
+          const totals = {};
+          for (const key of fields) {
+            const total = BigInt(record.totals[key]);
+            totals[key] = String(total * next / sum - total * offset / sum);
+          }
+          detail.daily_trend.push({date:year + "-" + String(i+1).padStart(2,"0") + "-10",totals});
+          offset = next;
+        }
+        return detail;
+      }
       return detailFor(record, filters.metric || "tokens");
     },
     async claimInvitationBatch(payload = {}) {

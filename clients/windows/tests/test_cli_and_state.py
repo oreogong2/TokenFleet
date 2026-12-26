@@ -130,7 +130,7 @@ class CLIAndStateTests(unittest.TestCase):
             mock.patch.object(tokenfleet_cli, "CredentialStore") as credential_store,
             mock.patch.object(tokenfleet_cli, "StateStore") as state_store,
             mock.patch.object(tokenfleet_cli, "SettingsStore") as settings_store,
-            mock.patch.object(tokenfleet_cli, "is_registered", return_value=True),
+            mock.patch.object(tokenfleet_cli, "schedule_mode", return_value="task"),
             mock.patch.object(tokenfleet_cli, "_client") as client,
         ):
             config_store.return_value.load.return_value = SimpleNamespace(

@@ -58,6 +58,59 @@ struct ServerPriceCatalogFixtureCheck {
         } catch TokenPriceCatalogError.staleCatalog {}
         let single = TokenPricingUsage(inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0,
             cacheWriteTokens: 0, totalTokens: 1_000_000, breakdownComplete: true)
+        var cursor = google
+        cursor["id"] = "10000000-0000-4000-8000-000000000002"
+        cursor["model"] = "composer-2.5"
+        cursor["source_url"] = "https://cursor.com/docs/models/cursor-composer-2-5"
+        cursor["tool"] = "Cursor"
+        var helium = google
+        helium["id"] = "10000000-0000-4000-8000-000000000003"
+        helium["model"] = "gemini-helium-medium"
+        var split = google
+        split["id"] = "10000000-0000-4000-8000-000000000004"
+        split["model"] = "deepseek-flash"
+        split["source_url"] = "https://api-docs.deepseek.com/quick_start/pricing"
+        split["tool"] = "*"
+        split["pricing_note"] = DeepSeekPeak.rule
+        split["effective_from"] = "2026-12-26"
+        split["cache_read_per_million"] = "0.006"
+        split["input_per_million"] = "0.30"
+        let newest = try ServerTokenPriceCatalog.decode(replacing(payload, ["prices": rows + [google, cursor, helium, split]]))
+        try expect(newest.beta18ProjectionVersion == rich.version, "beta.18 projection changed")
+        try expect(newest.estimate(tool: "Cursor", model: "composer-2.5", usage: single,
+            date: "2026-12-28", pricingVersion: "fixture")?.costUSD == 3, "missing Cursor rate")
+        try expect(newest.estimate(tool: "Codex", model: "composer-2.5", usage: single,
+            date: "2026-12-28", pricingVersion: "fixture") == nil, "cursor rate applied to SDK")
+        try expect(newest.estimate(tool: "Antigravity", model: "gemini-helium-medium", usage: single,
+            date: "2026-12-28", pricingVersion: "fixture")?.costUSD == 3, "missing helium rate")
+        try expect(newest.estimate(tool: "Codex", model: "deepseek-flash", usage: single,
+            date: "2026-12-28", pricingVersion: "fixture") == nil, "missing time counted as off-peak")
+        var half = single
+        half.deepseekPeak = DeepSeekPeak(input: 500000)
+        try expect(newest.estimate(tool: "Codex", model: "deepseek-flash", usage: half,
+            date: "2026-12-28", pricingVersion: "fixture")?.costUSD == 0.225, "peak price arithmetic")
+        let peakCSV = root.appendingPathComponent("peak.json")
+        let timestamps = ["2026-12-28T02:00:00Z", "2026-12-28T04:00:00Z", "2026-12-29"]
+        let dailyRecords = timestamps.map {
+            CursorUsageCSVRecord(timestamp: $0, kind: "usage", model: "deepseek-flash", maxMode: false,
+                inputTokens: 10, cacheWriteTokens: 0, cacheReadTokens: 5,
+                outputTokens: 2, reportedTotalTokens: 17, costUSD: 0)
+        }
+        let encoded = try JSONEncoder().encode(dailyRecords)
+        let raw: [String: Any] = ["schema_version": 1, "imported_at": timestamps[0],
+                                  "records": try JSONSerialization.jsonObject(with: encoded)]
+        try JSONSerialization.data(withJSONObject: raw).write(to: peakCSV)
+        let dailyPeak = UsageCollector.collectUsageSnapshotForTests(cursorUsageImportURL: peakCSV,
+            includeExperimentalAgentSources: true, pricing: nil)
+        try expect(dailyPeak.daily.count == 2, "expected two simulated pricing days")
+        try expect(dailyPeak.daily[0].atomicUsage?.first?.deepseekPeak == DeepSeekPeak(input: 10,output: 2,read: 5),
+            "imported peak/off-peak split")
+        try expect(dailyPeak.daily[1].atomicUsage?.first?.deepseekPeak == nil, "date-only import became midnight pricing")
+        for hour in 0..<24 {
+            let expected = (9..<12).contains(hour) || (14..<18).contains(hour)
+            try expect(DeepSeekPeak.isPeak(day: "2026-12-28", hour: hour) == expected, "local peak boundary")
+            try expect(DeepSeekPeak.isPeak(day: "2027-02-08", hour: hour) == false, "holiday price")
+        }
         for tool in ["Antigravity", "Codex"] {
             let cost = rich.estimate(tool: tool, model: "gemini-4-neon-xhigh", usage: single,
                 date: "2026-12-13", pricingVersion: "fixture")?.costUSD

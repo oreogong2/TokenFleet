@@ -145,6 +145,10 @@ def validate_label(value: str) -> str:
     return value
 
 
+DEEPSEEK_MODELS = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}
+PEAK_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens")
+
+
 def validate_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     expected = {
         "date",
@@ -158,6 +162,16 @@ def validate_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
         "cache_write_tokens",
         "completeness",
     }
+    if "deepseek_peak" in bucket:
+        expected.add("deepseek_peak")
+        peak = bucket["deepseek_peak"]
+        if (not isinstance(peak, dict) or set(peak) != set(PEAK_FIELDS)
+                or not isinstance(bucket.get("model"), str)
+                or bucket["model"].lower() not in DEEPSEEK_MODELS
+                or not "2026-12-26" <= str(bucket.get("date")) <= "2027-12-31"
+                or any(type(v) is not int or type(bucket.get(k)) is not int
+                       or not 0 <= v <= bucket[k] for k, v in peak.items())):
+            raise ProtocolError("invalid DeepSeek peak usage")
     if set(bucket) != expected:
         raise ProtocolError("usage bucket fields are invalid")
     try:

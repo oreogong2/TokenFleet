@@ -51,7 +51,7 @@ ARCHITECTURES_RAW="${TOKENFLEET_ARCHITECTURES:-arm64 x86_64}"
 read -r -a ARCHITECTURES <<<"$ARCHITECTURES_RAW"
 ICON_GENERATOR="$ROOT_DIR/script/generate_tokenfleet_icon.swift"
 ICON_HOST_ARCH="$(/usr/bin/uname -m)"
-VERSION="${TOKENFLEET_VERSION:-0.1.0-beta.18}"
+VERSION="${TOKENFLEET_VERSION:-0.1.0-beta.19}"
 BUNDLE_ID="${TOKENFLEET_BUNDLE_ID:-com.lingdong.TokenFleet}"
 UPDATE_API_URL="${TOKENFLEET_UPDATE_API_URL:-}"
 COMMUNITY_SERVER_URL="${TOKENFLEET_COMMUNITY_SERVER_URL:-}"
@@ -322,6 +322,7 @@ cp "$EXECUTABLE" "$MACOS/$PRODUCT_NAME"
 cp "$HELPER_EXECUTABLE" "$HELPERS/$HELPER_NAME"
 cp "$HISTORY_DECODER" "$HELPERS/TokenFleetHistoryDecoder"
 cp "$ROOT_DIR/vendor/zstd/LICENSE" "$RESOURCES/Zstandard-LICENSE.txt"
+cp "$ROOT_DIR/clients/windows/tokenfleet/source_upgrade.py" "$RESOURCES/source_upgrade.py"
 [[ -f "$ICON_GENERATOR" ]] || {
   echo "TokenFleet icon generator is missing." >&2
   exit 2
