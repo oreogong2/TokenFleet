@@ -288,6 +288,17 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(refused.lastSyncAt == restoredAt && refused.failureCount == 1 &&
             refused.lastOmittedIncompleteBucketCount == 1 && refused.nextAttemptAt == nil && refused.rejectedUntil.count == 1,
             "all rejected changed successful receipt or skipped retry")
+        let waiting = try await rejecting.synchronize(snapshot: snapshot, serverURL: refused.serverURL,
+            now: later.addingTimeInterval(30))
+        try expect(waiting.lastError != nil && waiting.lastError == refused.lastError &&
+            waiting.failureCount == 1 && waiting.lastSyncAt == restoredAt && waiting.rejectedUntil == refused.rejectedUntil,
+            "an empty check hid the pending rejection")
+        let manual = try await service.synchronize(snapshot: snapshot, serverURL: refused.serverURL,
+            force: true, now: later.addingTimeInterval(45))
+        try expect(manual.lastError == nil && manual.rejectedUntil.isEmpty && manual.failureCount == 0 &&
+            manual.lastSyncAt == later.addingTimeInterval(45), "confirmed retry did not clear rejection")
+        let afterManual = await http.requestCount
+        try expect(afterManual == recoveredRequestCount + 1, "manual retry did not bypass per-row delay")
         var reset = recoveredState
         reset.syncedBucketHashes.removeAll()
         try stateStore.save(reset)
@@ -333,13 +344,13 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         rebuilt.daily[0].atomicUsage?[0].model = UsageModelPrivacy.redacted
         let skipped = try await service.synchronize(snapshot: rebuilt, serverURL: prior.serverURL, force: true)
         let requests = await http.requestCount
-        try expect(requests == recoveredRequestCount && skipped.lastOmittedIncompleteBucketCount == 1
+        try expect(requests == afterManual && skipped.lastOmittedIncompleteBucketCount == 1
             && skipped.syncedBucketHashes == prior.syncedBucketHashes, "Re-uploaded a legacy path under a second key")
         prior.syncedBucketHashes.removeAll()
         try stateStore.save(prior)
         let fresh = try await service.synchronize(snapshot: rebuilt, serverURL: prior.serverURL)
         let freshRequests = await http.requestCount
-        try expect(freshRequests == recoveredRequestCount && fresh.lastOmittedIncompleteBucketCount == 1
+        try expect(freshRequests == afterManual && fresh.lastOmittedIncompleteBucketCount == 1
             && fresh.syncedBucketHashes.isEmpty, "Uploaded a path after losing local receipts")
         let snapshotAfterRecovery = try canonicalJSON(snapshot)
         try expect(

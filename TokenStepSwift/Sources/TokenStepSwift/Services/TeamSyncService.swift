@@ -606,9 +606,14 @@ actor TeamSyncService {
             // all absent natural keys in the local ledger and never synthesize
             // a tombstone, including during force sync.
             if pending.isEmpty {
-                // No receipt: keep the confirmed upload time. Clear stale transport errors.
-                state.lastError = nil
-                state.failureCount = 0
+                // A local check cannot clear a rejection while the same content
+                // is waiting. Transport failures have their own retry deadline.
+                let waitingForValidation = !deferred.isEmpty && state.nextAttemptAt == nil
+                    && state.lastFailureWasOffline != true
+                if !waitingForValidation {
+                    state.lastError = nil
+                    state.failureCount = 0
+                }
                 state.lastFailureWasOffline = nil
                 state.nextAttemptAt = nil
                 try ensureOperation(operation)
