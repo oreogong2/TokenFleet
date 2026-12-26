@@ -34,7 +34,7 @@ try {
     # Only fixture diagnostics are needed. Never dump the environment or credentials.
     Get-Content -LiteralPath $out | Where-Object { $_ -match '^TF-CI ' } | Write-Output
     if ($child.ExitCode -ne 0 -or -not (Select-String -Path $out -Pattern '^TF-CI PASS$' -Quiet)) {
-        Get-Content -LiteralPath $err -Tail 16 | Write-Output
+        Get-Content -LiteralPath $err -Tail 32 | Write-Output
         throw "Standard-user test failed."
     }
 }

@@ -87,8 +87,14 @@ $ErrorActionPreference = 'Stop'
 $handle = [IO.File]::Open((Join-Path $env:LOCALAPPDATA 'TokenFleet\bin\tokenfleet.cmd'),
                           'Open','Read','Read')
 try {
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File .\windows\install.ps1 -CommunityServer https://community.example -NoPathUpdate -NoOpen
-    if ($LASTEXITCODE -eq 0) { throw 'expected publication failure' }
+    $ErrorActionPreference = 'Continue'
+    $result = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File .\windows\install.ps1 -CommunityServer https://community.example -NoPathUpdate -NoOpen 2>&1
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($exitCode -eq 0) { throw 'expected publication failure' }
+    if (($result | Out-String) -notmatch 'WriteAllText|tokenfleet\.cmd') {
+        throw 'upgrade failed before the intended locked-launcher check'
+    }
 } finally { $handle.Dispose() }
 """
     run(*ps, "-Command", hold)

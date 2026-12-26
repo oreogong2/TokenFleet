@@ -35,7 +35,7 @@ class InstallationConfigTests(unittest.TestCase):
         self.assertIn("local-dashboard.token", installer)
         self.assertIn("$scheduledTaskWasRegistered", installer)
         self.assertIn("$entrypoint _refresh-schedule", installer)
-        self.assertIn("ensure_schedule(script, upgrade=True)", (windows_root / "tokenfleet_cli.py").read_text())
+        self.assertIn("ensure_schedule(script, upgrade=True)", (windows_root / "tokenfleet_cli.py").read_text(encoding="utf-8"))
         self.assertNotIn("Get-ItemPropertyValue", installer + uninstaller)
         self.assertNotIn("codex-event-model-start", installer)
         self.assertIn("-WorkingDirectory $installRoot", installer)

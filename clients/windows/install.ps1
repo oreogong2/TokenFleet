@@ -170,7 +170,13 @@ Path(sys.argv[1]).write_bytes(secrets.token_urlsafe(32).encode() + bytes((10,)))
 }
 $tokenAcl = [System.Security.AccessControl.FileSecurity]::new()
 $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$tokenAcl.SetOwner($currentUserSid)
+# The current user created the token. Changing its owner again during an
+# in-place upgrade can require privileges a standard user does not hold.
+# Only replace the access rules; check the resulting DACL before publishing.
+$originalOwner = (Get-Acl -LiteralPath $actionTokenPath).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($originalOwner -notin @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")) {
+    throw "Unexpected local action token owner."
+}
 $tokenAcl.SetAccessRuleProtection($true, $false)
 foreach ($sidValue in @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")) {
     $sid = [System.Security.Principal.SecurityIdentifier]::new($sidValue)
@@ -181,7 +187,27 @@ foreach ($sidValue in @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")) {
     )
     [void]$tokenAcl.AddAccessRule($rule)
 }
-Set-Acl -LiteralPath $actionTokenPath -AclObject $tokenAcl
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    [IO.File]::SetAccessControl($actionTokenPath, $tokenAcl)
+}
+else {
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($actionTokenPath), $tokenAcl)
+}
+$applied = Get-Acl -LiteralPath $actionTokenPath
+$expectedSids = @($currentUserSid.Value, "S-1-5-18", "S-1-5-32-544")
+$grants = @($applied.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+if (-not $applied.AreAccessRulesProtected -or $grants.Count -ne 3 -or
+    $applied.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $originalOwner) {
+    throw "Local action token permissions could not be verified."
+}
+foreach ($expectedSid in $expectedSids) {
+    $matchesForSid = @($grants | Where-Object {
+        $_.IdentityReference.Value -eq $expectedSid -and
+        $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+        $_.FileSystemRights -eq [System.Security.AccessControl.FileSystemRights]::FullControl
+    })
+    if ($matchesForSid.Count -ne 1) { throw "Local action token access rules are incorrect." }
+}
 
 & $runtimePython -m compileall -q $stagedApp
 if ($LASTEXITCODE -ne 0) {
