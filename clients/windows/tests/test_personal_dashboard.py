@@ -41,6 +41,9 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(request("upgrade","x"*43)[0],409)
         from tokenfleet import local_dashboard as dash
         from tokenfleet.source_upgrade import operation_lock
+        with dash._ACTION_LOCK:
+            self.assertEqual(request("version","x"*43)[0],200)
+            self.assertEqual(request("sync","x"*43)[0],409)
         pin = json.dumps({"version":"0.1.0-beta.19","commit":"a"*40}).encode()
         client.community_origin = "https://community.example"
         with (patch.object(dash,"os", SimpleNamespace(name="nt")),

@@ -39,6 +39,21 @@ private actor OfflineThenRecoveryHTTPClient: TeamSyncHTTPClient {
     }
 }
 
+private actor PartialReceiptHTTP: TeamSyncHTTPClient {
+    private(set) var batches = [[String]]()
+    func send(_ request: URLRequest) async throws -> TeamSyncHTTPResponse {
+        let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String:Any]
+        let models = (json?["buckets"] as? [[String:Any]] ?? []).compactMap { $0["model"] as? String }
+        batches.append(models)
+        if let index = models.firstIndex(of: "bad-model") {
+            let data = try JSONSerialization.data(withJSONObject: ["detail": [["loc": ["body","buckets",index] as [Any]]]])
+            return TeamSyncHTTPResponse(data: data, statusCode: 422)
+        }
+        return TeamSyncHTTPResponse(
+            data: Data(#"{"created":1,"updated":0,"unchanged":0,"ledger_version":8}"#.utf8), statusCode: 200)
+    }
+}
+
 private struct RejectEveryBucket: TeamSyncHTTPClient {
     func send(_ request: URLRequest) async throws -> TeamSyncHTTPResponse {
         TeamSyncHTTPResponse(data: Data(#"{"detail":[{"loc":["body","buckets",0]}]}"#.utf8), statusCode: 422)
@@ -249,7 +264,15 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         let after = try TeamSyncProtocol.contentHash(for: peakBucket)
         try expect(before != after, "peak counts omitted from receipt")
         let later = restoredAt.addingTimeInterval(1800)
+        var stale = recoveredState
+        stale.lastError = "offline"
+        stale.nextAttemptAt = restoredAt
+        stale.lastFailureWasOffline = true
+        stale.failureCount = 3
+        try stateStore.save(stale)
         let nothing = try await service.synchronize(snapshot: snapshot, serverURL: recoveredState.serverURL, now: later)
+        try expect(nothing.lastError == nil && nothing.lastFailureWasOffline == nil && nothing.failureCount == 0
+            && nothing.nextAttemptAt == nil, "no-op left a stale transport error")
         try expect(nothing.lastSyncAt == restoredAt && nothing.lastAttemptAt == later, "no-op counted as upload")
         let rejecting = TeamSyncService(httpClient: RejectEveryBucket(),
             credentialStore: FixtureCredentialStore(values: ["fixture-server-device": "fixture-device-secret"]),
@@ -263,8 +286,44 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         }
         let refused = try unwrap(stateStore.load(), "lost rejected state")
         try expect(refused.lastSyncAt == restoredAt && refused.failureCount == 1 &&
-            refused.lastOmittedIncompleteBucketCount == 1 && refused.nextAttemptAt != nil,
+            refused.lastOmittedIncompleteBucketCount == 1 && refused.nextAttemptAt == nil && refused.rejectedUntil.count == 1,
             "all rejected changed successful receipt or skipped retry")
+        var reset = recoveredState
+        reset.syncedBucketHashes.removeAll()
+        try stateStore.save(reset)
+        let selective = PartialReceiptHTTP()
+        let partialService = TeamSyncService(httpClient: selective,
+            credentialStore: FixtureCredentialStore(values: ["fixture-server-device": "fixture-device-secret"]),
+            stateStore: stateStore, machineFingerprint: { String(repeating: "a", count: 64) })
+        var split = snapshot
+        var bad = try unwrap(split.daily[0].atomicUsage?.first, "no fixture bucket")
+        bad.model = "bad-model"
+        split.daily[0].atomicUsage?.append(bad)
+        split.daily[0].totalTokens += bad.totalTokens
+        let partial = try await partialService.synchronize(snapshot: split, serverURL: reset.serverURL, now: later)
+        try expect(partial.rejectedUntil.count == 1 && partial.syncedBucketHashes.count == 1,
+                   "expected one valid receipt alongside a rejected bucket")
+        let quiet = try await partialService.synchronize(snapshot: split, serverURL: reset.serverURL,
+            now: later.addingTimeInterval(60))
+        let initialBatches = await selective.batches
+        try expect(initialBatches.count == 2 && quiet.failureCount == 0 && quiet.lastSyncAt == later,
+                   "unchanged rejected row created global backoff")
+        var other = bad
+        other.model = "new-model"
+        split.daily[0].atomicUsage?.append(other)
+        split.daily[0].totalTokens += other.totalTokens
+        let more = try await partialService.synchronize(snapshot: split, serverURL: reset.serverURL,
+            now: later.addingTimeInterval(90))
+        let newBatches = await selective.batches
+        try expect(newBatches.last == ["new-model"] && more.syncedBucketHashes.count == 2,
+                   "rejected aggregate delayed unrelated new usage")
+        do {
+            _ = try await partialService.synchronize(snapshot: split, serverURL: reset.serverURL,
+                now: later.addingTimeInterval(901))
+            throw FixtureFailure.failed("rejected row never retried")
+        } catch let error as TeamSyncProtocolError {
+            try expect(error == .allBucketsRejected, "retry error misclassified")
+        }
         var prior = recoveredState
         var old = try unwrap(TeamSyncProtocol.dailyBuckets(snapshot: snapshot).first, "Missing bucket")
         old.model = "/Users/example/private/weights"

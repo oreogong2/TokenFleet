@@ -24,6 +24,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
     var terminalReason: TeamSyncTerminalReason?
     var lastOmittedIncompleteBucketCount: Int
     var lastLedgerVersion: Int?
+    var rejectedUntil: [String: Date] = [:]
     var syncedBucketHashes: [String: String]
 
     enum CodingKeys: String, CodingKey {
@@ -44,6 +45,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
         case terminalReason = "terminal_reason"
         case lastOmittedIncompleteBucketCount = "last_omitted_incomplete_bucket_count"
         case lastLedgerVersion = "last_ledger_version"
+        case rejectedUntil = "rejected_until"
         case syncedBucketHashes = "synced_bucket_hashes"
     }
 
@@ -112,6 +114,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
             forKey: .lastOmittedIncompleteBucketCount
         ) ?? 0
         lastLedgerVersion = try container.decodeIfPresent(Int.self, forKey: .lastLedgerVersion)
+        rejectedUntil = try container.decodeIfPresent([String: Date].self, forKey: .rejectedUntil) ?? [:]
         syncedBucketHashes = try container.decodeIfPresent([String: String].self, forKey: .syncedBucketHashes) ?? [:]
     }
 

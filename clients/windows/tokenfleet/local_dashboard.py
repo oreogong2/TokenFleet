@@ -347,7 +347,16 @@ def dashboard_handler_class(
             if length < 0:
                 self._send_json(400, {"error": "请求长度无效"})
                 return
-            if self.path in ("/api/version", "/api/upgrade"):
+            if self.path == "/api/version":
+                if length != 2 or self.rfile.read(length) != b"{}":
+                    self._send_json(400, {"error":"版本请求无效"})
+                    return
+                try:
+                    self._send_json(200, client_factory(paths).source_release())
+                except (OSError, RuntimeError, ValueError):
+                    self._send_json(503, {"error":"版本检查暂不可用，请稍后重试"})
+                return
+            if self.path == "/api/upgrade":
                 if not 2 <= length <= 256:
                     self._send_json(400, {"error":"版本请求无效"})
                     return
@@ -361,9 +370,6 @@ def dashboard_handler_class(
                     request = json.loads(self.rfile.read(length))
                     client = client_factory(paths)
                     release = client.source_release()
-                    if self.path == "/api/version":
-                        self._send_json(200, release)
-                        return
                     expected = {"version": release["version"], "commit": release["commit"]}
                     if (request != expected or not release["available"] or os.name != "nt"
                             or not paths.install_marker.is_file()):

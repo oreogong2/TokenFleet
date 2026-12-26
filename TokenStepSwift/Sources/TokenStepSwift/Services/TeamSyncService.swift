@@ -577,6 +577,8 @@ actor TeamSyncService {
             }
             let bucketBuild = try TeamSyncProtocol.dailyBucketBuild(snapshot: snapshot)
             state.lastOmittedIncompleteBucketCount = bucketBuild.omittedIncompleteBucketCount
+            // Content hashes include the key. A correction bypasses the wait.
+            var deferred = [String: Date]()
             var pending: [(bucket: TeamSyncDailyBucket, hash: String)] = []
             for bucket in bucketBuild.buckets {
                 if let earliest = state.uploadNotBeforeDate, bucket.date < earliest { continue }
@@ -587,16 +589,28 @@ actor TeamSyncService {
                     continue
                 }
                 let hash = try TeamSyncProtocol.contentHash(for: bucket)
-                if force || state.syncedBucketHashes[bucket.naturalKey] != hash {
+                if let deadline = state.rejectedUntil[hash] {
+                    deferred[hash] = deadline
+                    if !force, deadline > now, deadline.timeIntervalSince(now) <= 900 {
+                        state.lastOmittedIncompleteBucketCount += 1
+                        continue
+                    }
+                }
+                if force || deferred[hash] != nil || state.syncedBucketHashes[bucket.naturalKey] != hash {
                     pending.append((bucket, hash))
                 }
             }
+            state.rejectedUntil = deferred
             // v1 has no reliable proof that a missing tool/model/source means
             // deletion rather than a temporarily unavailable collector. Keep
             // all absent natural keys in the local ledger and never synthesize
             // a tombstone, including during force sync.
             if pending.isEmpty {
-                // Nothing was acknowledged. Advance only the scheduler's check time.
+                // No receipt: keep the confirmed upload time. Clear stale transport errors.
+                state.lastError = nil
+                state.failureCount = 0
+                state.lastFailureWasOffline = nil
+                state.nextAttemptAt = nil
                 try ensureOperation(operation)
                 try stateStore.save(state)
                 return state
@@ -657,6 +671,9 @@ actor TeamSyncService {
                         let rejected = Self.rejectedBucketIndices(response.data, count: chunk.count)
                         if !rejected.isEmpty {
                             validationRetries += 1
+                            for index in rejected {
+                                state.rejectedUntil[chunk[index].hash] = now.addingTimeInterval(900)
+                            }
                             state.lastOmittedIncompleteBucketCount += rejected.count
                             chunk = chunk.enumerated().filter { !rejected.contains($0.offset) }.map(\.element)
                             continue
@@ -683,6 +700,7 @@ actor TeamSyncService {
                 acknowledgedCount += chunk.count
                 committedState.lastLedgerVersion = ingestResponse.ledgerVersion
                 for item in chunk {
+                    committedState.rejectedUntil.removeValue(forKey: item.hash)
                     committedState.syncedBucketHashes[item.bucket.naturalKey] = item.hash
                 }
                 try ensureOperation(operation)
@@ -708,6 +726,16 @@ actor TeamSyncService {
             }
             state.lastError = protocolError.localizedDescription
             state.lastFailureWasOffline = protocolError == .networkUnavailable
+            if protocolError == .allBucketsRejected {
+                // Validation failures are scoped to the rejected hashes.
+                // Schedule the normal check without blocking unrelated new rows.
+                state.nextAttemptAt = nil
+                state.failureCount = 1
+                state.automaticRetryStopped = false
+                state.terminalReason = nil
+                try stateStore.save(state)
+                throw protocolError
+            }
             state.failureCount += 1
             if shouldRetry(protocolError) {
                 state.automaticRetryStopped = false
@@ -822,7 +850,7 @@ actor TeamSyncService {
 
     private func shouldRetry(_ error: TeamSyncProtocolError) -> Bool {
         switch error {
-        case .networkUnavailable, .credentialStoreTemporarilyUnavailable, .invalidIngestResponse, .allBucketsRejected, .clockSkew:
+        case .networkUnavailable, .credentialStoreTemporarilyUnavailable, .invalidIngestResponse, .clockSkew:
             return true
         case let .httpStatus(status):
             return status != 401 && status != 403

@@ -399,7 +399,8 @@ final class AppState: ObservableObject {
             return data.buckets.reduce(into: 0) { count, bucket in
                 if let floor = state.uploadNotBeforeDate, bucket.date < floor { return }
                 if bucket.model == UsageModelPrivacy.redacted || UsageModelPrivacy.isPath(bucket.model) { return }
-                if (try? TeamSyncProtocol.contentHash(for: bucket)) != state.syncedBucketHashes[bucket.naturalKey] { count += 1 }
+                if let hash = try? TeamSyncProtocol.contentHash(for: bucket),
+                   state.rejectedUntil[hash] != nil || hash != state.syncedBucketHashes[bucket.naturalKey] { count += 1 }
             }
         }.value
     }
