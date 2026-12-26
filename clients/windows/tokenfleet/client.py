@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -39,7 +41,7 @@ from .protocol import (
     signed_headers,
     validate_ingest_response,
 )
-from .state import ClientState, StateStore
+from .state import ClientState, StateStore, atomic_write
 from .machine_identity import current_machine_fingerprint
 from datetime import datetime, timezone
 from .settings import ClientSettings, SettingsStore
@@ -212,6 +214,7 @@ class TokenFleetClient:
             return SyncSummary(0, 0, 0, 0, 0, 0, generated)
 
         totals = {"created": 0, "updated": 0, "unchanged": 0, "ledger_version": 0}
+        accepted = []
         acknowledged_count = 0
         acknowledged_tokens = 0
         chunks = self._chunks(buckets_to_upload, generated=generated)
@@ -252,6 +255,7 @@ class TokenFleetClient:
                 break
             if validated is None:
                 continue
+            accepted.extend(buckets)
             acknowledged_count += len(buckets)
             acknowledged_tokens += sum(sum(bucket[field] for field in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")) for bucket in buckets)
             for field in ("created", "updated", "unchanged"):
@@ -266,6 +270,12 @@ class TokenFleetClient:
         state.last_uploaded_tokens = acknowledged_tokens
         state.last_omitted_bucket_count = omitted_count
         self.state_store.save(state)
+        try:
+            atomic_write(self.state_store.path.with_name("sync-receipts.json"), canonical_json({
+                "at": generated, "accepted": [self._receipt(state, b) for b in accepted]
+            }))
+        except RuntimeError:
+            pass  # Diagnostic receipts must not invalidate a successful upload.
         return SyncSummary(
             buckets=acknowledged_count,
             total_tokens=acknowledged_tokens,
@@ -314,6 +324,44 @@ class TokenFleetClient:
     def rank_url(self) -> str:
         credential = self._credential_for_pinned_origin()
         return credential.server_origin + PUBLIC_RANK_PATH
+
+    def source_release(self) -> dict[str, Any]:
+        from .source_upgrade import check_pin
+        data = self.transport.get(self.community_origin + "/desktop-release.json", headers={}, expected_status=200)
+        return check_pin(data, APP_VERSION)
+
+    def personal_overview(self) -> dict[str, Any]:
+        credential = self._credential_for_pinned_origin()
+        path = "/api/v1/devices/me/overview"
+        headers = signed_headers(device_id=credential.device_id, device_secret=credential.device_secret,
+                                 body=b"", path=path, method="GET",
+                                 machine_fingerprint=self.state_store.load().machine_fingerprint)
+        headers.pop("Content-Type", None)
+        result = self._machine_request(lambda: self.transport.get(
+            credential.server_origin + path, headers=headers, expected_status=200))
+        if (not isinstance(result, dict) or not isinstance(result.get("devices"), list)
+                or any(not isinstance(row, dict) for row in result["devices"])
+                or sum(row.get("current") is True for row in result["devices"]) != 1
+                or not isinstance(result.get("months"), list) or len(result["months"]) != 12):
+            raise ProtocolError("个人统计暂不可用")
+        return result
+
+    def _receipt(self, state: ClientState, bucket: dict[str, Any]) -> str:
+        return hashlib.sha256(canonical_json([state.device_public_id, bucket])).hexdigest()
+
+    def pending_count(self, buckets: list[dict[str, Any]]) -> int | None:
+        state = self.state_store.load()
+        if not state.last_sync_at or state.reconnect_required:
+            return None
+        try:
+            data = json.loads(self.state_store.path.with_name("sync-receipts.json").read_bytes())
+            if not isinstance(data, dict) or data.get("at") != state.last_sync_at or not isinstance(data.get("accepted"), list):
+                return None
+            accepted = set(data["accepted"])
+        except (OSError, TypeError, ValueError):
+            return None
+        return sum(self._receipt(state, b) not in accepted for b in buckets
+                   if b["date"] >= (state.upload_not_before_date or "") and redact_model_path(b["model"]) != LOCAL_PATH_MODEL)
 
     def annual_url(self) -> str:
         credential = self._credential_for_pinned_origin()

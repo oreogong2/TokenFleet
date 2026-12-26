@@ -75,6 +75,9 @@ final class AppState: ObservableObject {
     @Published private(set) var isOpeningCommunityLeaderboard = false
     @Published private(set) var cursorImportStatus: String?
     @Published private(set) var cursorImportedUsageRecordCount: Int? = nil
+    @Published private(set) var sourceUpdate: SourceRelease?
+    @Published private(set) var sourceUpdateStatus = ""
+    private var checkingSource = false
     @Published var lastError: String?
 
     private var timer: Timer?
@@ -337,6 +340,70 @@ final class AppState: ObservableObject {
         )
     }
 
+    func checkSourceRelease() async {
+        guard !checkingSource, !UpdateService.isConfigured, let origin = fixedCommunityServerOrigin else { return }
+        checkingSource = true
+        defer { checkingSource = false }
+        sourceUpdate = nil
+        sourceUpdateStatus = L("检查中…")
+        do {
+            var request = URLRequest(url: origin.appendingPathComponent("desktop-release.json"))
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let loader = BoundedDataLoader(maximumBytes: 2048,
+                configuration: BoundedNetworkPolicy.ephemeralConfiguration(requestTimeout: 8, resourceTimeout: 12))
+            let (data, response) = try await loader.load(request)
+            guard response.statusCode == 200, response.url == request.url,
+                  let release = try? JSONDecoder().decode(SourceRelease.self, from: data),
+                  release.isValid else { throw TeamSyncProtocolError.invalidServerURL }
+            if release.isNewer(than: UpdateService.currentVersion) {
+                sourceUpdate = release
+                sourceUpdateStatus = L("发现新版本") + " " + release.version
+            } else {
+                sourceUpdateStatus = L("已是最新版本")
+            }
+        } catch {
+            sourceUpdateStatus = L("暂时无法检查版本")
+        }
+    }
+
+    func installSourceRelease(_ confirmed: SourceRelease) {
+        guard sourceUpdate == confirmed, confirmed.isValid,
+              confirmed.isNewer(than: UpdateService.currentVersion), !UpdateService.isConfigured,
+              !isTeamSyncing, !isRefreshing, let origin = fixedCommunityServerOrigin,
+              let helper = Bundle.main.url(forResource: "source_upgrade", withExtension: "py")
+        else { sourceUpdateStatus = L("暂时无法升级"); return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        task.arguments = ["-I", "-B", helper.path, "--origin", origin.absoluteString,
+                          "--current", UpdateService.currentVersion, "--version", confirmed.version,
+                          "--commit", confirmed.commit, "--parent", String(ProcessInfo.processInfo.processIdentifier)]
+        task.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        do {
+            try task.run()
+            NSApp.terminate(nil)
+        } catch { sourceUpdateStatus = L("暂时无法升级") }
+    }
+
+    func personalOverview() async throws -> PersonalOverview {
+        guard let origin = fixedCommunityServerOrigin, isCommunitySyncEnrollmentCompatible,
+              let device = teamSyncState?.devicePublicID else { throw TeamSyncProtocolError.notEnrolled }
+        let value = try await TeamSyncService.live.fetchPersonalOverview(serverURL: origin.absoluteString)
+        guard teamSyncState?.devicePublicID == device else { throw TeamSyncProtocolError.operationCancelled }
+        return value
+    }
+
+    func pendingCount() async -> Int? {
+        guard let state = teamSyncState, state.isEnrolled, let sample = snapshotForSync else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let data = try? TeamSyncProtocol.dailyBucketBuild(snapshot: sample) else { return nil as Int? }
+            return data.buckets.reduce(into: 0) { count, bucket in
+                if let floor = state.uploadNotBeforeDate, bucket.date < floor { return }
+                if bucket.model == UsageModelPrivacy.redacted || UsageModelPrivacy.isPath(bucket.model) { return }
+                if (try? TeamSyncProtocol.contentHash(for: bucket)) != state.syncedBucketHashes[bucket.naturalKey] { count += 1 }
+            }
+        }.value
+    }
+
     func openCommunityLeaderboard(isScreenshotRendering: Bool, yearReport: Bool = false) {
         guard !isScreenshotRendering,
               !isOpeningCommunityLeaderboard,
@@ -396,6 +463,9 @@ final class AppState: ObservableObject {
             credentialStorageAvailable = available
             guard !isTeamSyncing, teamSyncState == nil else { return }
             teamSyncState = loadedState
+            if settings.teamSyncEnabled && isCommunitySyncEnrollmentCompatible {
+                Task { await checkSourceRelease() }
+            }
             scheduleOfflineRecovery()
             if teamSyncState?.isEnrolled != true {
                 communityRank = nil

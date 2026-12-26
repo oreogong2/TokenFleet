@@ -225,6 +225,9 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         try expect(recoveredState.syncedBucketHashes.count == 1, "Recovered bucket was not committed")
         try await checkLocalKeychainRecovery(stateStore)
         try checkModelPrivacy()
+        let release = SourceRelease(version: "0.1.0-beta.19", commit: String(repeating: "a", count: 40))
+        try expect(release.isValid && release.isNewer(than: "0.1.0-beta.9"), "beta ordering")
+        try expect(!release.isNewer(than: "0.1.0-beta.19") && !release.isNewer(than: "0.1.0"), "downgrade")
         let peak = DeepSeekPeak(input: 5, output: 2, read: 3)
         let peakBucket = TeamSyncDailyBucket(date: "2026-12-28", timezone: "Asia/Shanghai",
             tool: "Codex", model: "deepseek-flash", inputTokens: 10, outputTokens: 4,

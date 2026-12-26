@@ -234,6 +234,12 @@ class ClientTests(unittest.TestCase):
             summary = client.sync()
             self.assertEqual(summary.buckets, 1)
             self.assertEqual(summary.total_tokens, 100)
+            self.assertEqual(client.pending_count(collection.buckets), 0)
+            self.assertEqual(client.pending_count([dict(self.bucket, output_tokens=9999)]), 1)
+            original = state_store.load()
+            original.last_sync_at = "2025-01-01T00:00:00Z"
+            state_store.save(original)
+            self.assertIsNone(client.pending_count(collection.buckets))
             self.assertEqual(len(transport.uploads), 1)
             url, body, headers = transport.uploads[0]
             self.assertEqual(url, "https://community.example.com/api/v1/usage/daily")

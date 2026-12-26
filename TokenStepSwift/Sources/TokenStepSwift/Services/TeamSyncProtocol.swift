@@ -988,12 +988,14 @@ enum TeamSyncProtocol {
         deviceSecret: String,
         timestamp: Int,
         nonce: String,
-        machineFingerprint: String? = nil
+        machineFingerprint: String? = nil,
+        personalOverview: Bool = false
     ) throws -> URLRequest {
         let serverURL = try normalizedServerURL(rawServerURL)
+        let path = personalOverview ? "/api/v1/devices/me/overview" : TeamSyncProtocolConfiguration.communityRankPath
         let endpoint = try endpointURL(
             serverURL: serverURL,
-            path: TeamSyncProtocolConfiguration.communityRankPath
+            path: path
         )
         let headers = signedHeaders(
             deviceID: deviceID,
@@ -1001,7 +1003,7 @@ enum TeamSyncProtocol {
             timestamp: timestamp,
             nonce: nonce,
             method: "GET",
-            path: TeamSyncProtocolConfiguration.communityRankPath,
+            path: path,
             body: Data(),
             machineFingerprint: machineFingerprint
         )

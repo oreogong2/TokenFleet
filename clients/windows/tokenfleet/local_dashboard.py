@@ -34,6 +34,8 @@ ACTION_TOKEN_HEADER = "X-TokenFleet-Token"
 HEALTH_CHALLENGE_HEADER = "X-TokenFleet-Health-Challenge"
 _ACTION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _RANK_CACHE_LOCK = threading.Lock()
+_SYNC_LOCK = threading.Lock()
+_UPGRADE_LOCK = threading.Lock()
 
 
 def dashboard_url(action_token: str | None = None) -> str:
@@ -168,6 +170,9 @@ def dashboard_data(
     state = client.state_store.load()
     return {
         "sync": {
+            "pending": client.pending_count(collection.buckets) if isinstance(client, TokenFleetClient) and not identity_error else None,
+            "sources": collection.diagnostics.source_status,
+            "records": collection.diagnostics.exact_records,
             "mode": schedule_mode(Path(__file__).resolve().parent.parent / "tokenfleet_cli.py"),
             "last_success_at": state.last_sync_at,
             "last_attempt_at": state.last_sync_attempt_at,
@@ -333,6 +338,57 @@ def dashboard_handler_class(
                 return
             if length < 0:
                 self._send_json(400, {"error": "请求长度无效"})
+                return
+            if self.path in ("/api/version", "/api/upgrade"):
+                if not 2 <= length <= 256:
+                    self._send_json(400, {"error":"版本请求无效"})
+                    return
+                if not _UPGRADE_LOCK.acquire(blocking=False):
+                    self._send_json(409, {"error":"正在核对版本"})
+                    return
+                try:
+                    request = json.loads(self.rfile.read(length))
+                    client = client_factory(paths)
+                    release = client.source_release()
+                    if self.path == "/api/version":
+                        self._send_json(200, release)
+                        return
+                    expected = {"version": release["version"], "commit": release["commit"]}
+                    if (request != expected or not release["available"] or os.name != "nt"
+                            or not paths.install_marker.is_file() or _SYNC_LOCK.locked()):
+                        self._send_json(409, {"error":"请重新核对版本，等待同步结束"})
+                        return
+                    helper = Path(__file__).resolve().with_name("source_upgrade.py")
+                    subprocess.Popen([sys.executable, "-I", "-B", str(helper), "--origin", client.community_origin,
+                                      "--version", release["version"], "--current", release["current"],
+                                      "--commit", release["commit"]], cwd=paths.root,
+                                     creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
+                    self._send_json(202, {"started":True})
+                except (OSError, RuntimeError, ValueError):
+                    self._send_json(503, {"error":"版本检查暂不可用，请稍后重试"})
+                finally:
+                    _UPGRADE_LOCK.release()
+                return
+            if self.path in ("/api/personal", "/api/sync"):
+                if length != 2 or self.rfile.read(length) != b"{}":
+                    self._send_json(400, {"error": "请求字段无效"})
+                    return
+                if self.path == "/api/personal":
+                    try:
+                        self._send_json(200, client_factory(paths).personal_overview())
+                    except (RuntimeError, OSError):
+                        self._send_json(503, {"error":"个人统计暂不可用，请检查设备连接与服务端版本"})
+                    return
+                if not _SYNC_LOCK.acquire(blocking=False):
+                    self._send_json(409, {"error":"正在同步，请稍候"})
+                    return
+                try:
+                    result = client_factory(paths).sync()
+                    self._send_json(200, {"acknowledged":result.buckets})
+                except (RuntimeError, OSError):
+                    self._send_json(503, {"error":"未完成同步，请检查网络和设备连接"})
+                finally:
+                    _SYNC_LOCK.release()
                 return
             if self.path == "/api/annual":
                 if length != 2 or self.rfile.read(length) != b"{}":

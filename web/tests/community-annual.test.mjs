@@ -122,3 +122,19 @@ test("calendar report includes leap day, sparse months and exact large totals", 
     assert.equal(route.filters.period,period);
   }
 });
+
+import { sourceCommand } from "../community-install.js";
+test("install commands use full pins, stop on failure, and never interpolate unusual origins", () => {
+  const release = {version:"0.1.0-beta.19",commit:"a".repeat(40)};
+  for (const windows of [false,true]) {
+    const code = sourceCommand(release, "https://community.example.com", windows);
+    assert.ok(code.includes("https://github.com/oreogong2/TokenFleet.git"));
+    assert.equal(code.split(release.commit).length,3);
+    assert.ok(code.indexOf("rev-parse HEAD") < code.indexOf(windows ? "install.ps1" : "install_from_source.sh"));
+    assert.ok(code.includes(windows ? "$LASTEXITCODE" : "&&"));
+    for (const origin of ["http://example.com","https://example.com/a","https://example.com;","https://user@example.com"]) {
+      assert.throws(() => sourceCommand(release, origin, windows));
+    }
+    assert.throws(() => sourceCommand({...release,commit:"HEAD"}, "https://community.example.com", windows));
+  }
+});

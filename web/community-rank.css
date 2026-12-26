@@ -247,3 +247,16 @@ body.community-mode:has(.rank-view)::before { display:none; }
   .yr-page .community-header nav,.rank-profile .community-header nav {flex-wrap:wrap;justify-content:flex-end}
   .yr-page .yr-total strong {font-size:clamp(23px,6.5vw,36px)}
 }
+
+.source-setup {padding:24px;border:1px solid var(--line);border-radius:12px;background:#fffdf7;margin:24px 0;line-height:1.65}
+.source-setup button[data-platform] {padding:8px 19px;background:white;color:#1d774f;border:1px solid #1d774f;border-radius:5px;margin-right:6px}
+.source-setup button[aria-pressed=true] {color:white;background:#1d774f}
+.source-setup p {margin:12px 0}
+.source-setup a {color:#1d774f;text-decoration:underline}
+.source-setup pre,.source-setup code {white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;user-select:all}
+.source-setup pre {margin:15px 0;background:#eef3ef;padding:16px;line-height:1.65}
+
+.source-setup .setup-id {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:12px;margin:14px 0}
+.source-setup .setup-id code {min-width:0;max-width:100%}
+.source-setup details {padding-top:12px;border-top:1px solid var(--line)}
+.source-setup summary {cursor:pointer;font-weight:600;color:#1d774f}

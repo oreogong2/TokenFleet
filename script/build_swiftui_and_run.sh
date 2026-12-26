@@ -322,6 +322,7 @@ cp "$EXECUTABLE" "$MACOS/$PRODUCT_NAME"
 cp "$HELPER_EXECUTABLE" "$HELPERS/$HELPER_NAME"
 cp "$HISTORY_DECODER" "$HELPERS/TokenFleetHistoryDecoder"
 cp "$ROOT_DIR/vendor/zstd/LICENSE" "$RESOURCES/Zstandard-LICENSE.txt"
+cp "$ROOT_DIR/clients/windows/tokenfleet/source_upgrade.py" "$RESOURCES/source_upgrade.py"
 [[ -f "$ICON_GENERATOR" ]] || {
   echo "TokenFleet icon generator is missing." >&2
   exit 2

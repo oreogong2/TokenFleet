@@ -30,7 +30,8 @@ issues a separate one-time code for every device.
   several computers add to the same participant without sharing an AI account.
 - Current-user Windows DPAPI storage. The device secret is never written or
   logged in plaintext and is not put in Windows roaming settings.
-- A Task Scheduler job every six hours, plus `status`, `preview`, `sync`,
+- The beta.19 preview adds daily receipt comparison, a manual sync action, signed personal device totals and trend comparisons. The local page checks the fixed community's release notice. Only a user-confirmed upgrade fetches the official source tag and verifies the full commit. A failed program swap restores the previous app directory.
+- A Task Scheduler job every six hours, with a current-user login fallback, plus `status`, `preview`, `sync`,
   `open-rank`, and `uninstall` commands.
 - The dashboard shows local totals for today, this week and the last 365 days
   (including today, Shanghai time). Today's community rank covers all linked

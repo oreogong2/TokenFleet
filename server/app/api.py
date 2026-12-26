@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import Settings
+from .personal import PersonalOverview, has_report, overview
 from .dependencies import (
     get_current_user,
     get_device_principal,
@@ -1180,6 +1181,17 @@ def list_devices(
     return list(session.scalars(query.order_by(Device.created_at, Device.id)))
 
 
+@router.get("/api/v1/devices/me/overview", response_model=PersonalOverview)
+def personal_overview(
+    response: Response,
+    principal: DevicePrincipal = Depends(get_device_principal),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> PersonalOverview:
+    response.headers["Cache-Control"] = "private, no-store"
+    return overview(session, principal, settings.public_max_scan_rows)
+
+
 @router.get(
     "/api/v1/devices/me/community-rank",
     response_model=DeviceCommunityRankResponse,
@@ -1252,7 +1264,8 @@ def issue_community_share_grant(
         user=user,
         max_scan_rows=settings.public_max_scan_rows,
     )
-    if not rank.public_profile_enabled or rank.rank is None or rank.nickname is None:
+    if (not rank.public_profile_enabled or rank.nickname is None
+            or (rank.rank is None and not has_report(session, organization, user))):
         session.rollback()
         raise HTTPException(status_code=403, detail="community share is unavailable")
 
@@ -1364,7 +1377,8 @@ def redeem_community_share_grant(
         user=user,
         max_scan_rows=settings.public_max_scan_rows,
     )
-    if not rank.public_profile_enabled or rank.rank is None or rank.nickname is None:
+    if (not rank.public_profile_enabled or rank.nickname is None
+            or (rank.rank is None and not has_report(session, organization, user))):
         session.rollback()
         raise HTTPException(status_code=403, detail="community share is unavailable")
     session.commit()

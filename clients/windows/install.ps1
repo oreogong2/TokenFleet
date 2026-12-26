@@ -101,29 +101,6 @@ $runValue = "TokenFleetCommunitySync"
 $loginWasRegistered = $null -ne (Get-ItemPropertyValue -LiteralPath $runKey -Name $runValue -ErrorAction SilentlyContinue)
 $workerPython = Join-Path $installRoot "runtime\Scripts\pythonw.exe"
 $workerScript = Join-Path $installRoot "app\tokenfleet_cli.py"
-if (Test-Path -LiteralPath $workerPython) {
-    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object {
-        $_.ExecutablePath -ieq $workerPython -and
-        $_.CommandLine -match ('(?i)(?:^|\s)"?' + [regex]::Escape($workerScript) + '"?\s+_worker(?:\s|$)')
-    } | ForEach-Object {
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
-    }
-}
-$dashboardWasRunning = $false
-if (Test-Path -LiteralPath $dashboardPidPath) {
-    $dashboardPidText = [System.IO.File]::ReadAllText($dashboardPidPath).Trim()
-    $dashboardPid = 0
-    if ([int]::TryParse($dashboardPidText, [ref]$dashboardPid) -and $dashboardPid -gt 0) {
-        $dashboardProcess = Get-Process -Id $dashboardPid -ErrorAction SilentlyContinue
-        if ($null -ne $dashboardProcess -and (Test-Path -LiteralPath $runtimePython)) {
-            $processPath = [System.IO.Path]::GetFullPath($dashboardProcess.Path)
-            if ($processPath -ieq [System.IO.Path]::GetFullPath($runtimePython)) {
-                Stop-Process -Id $dashboardPid -Force -ErrorAction Stop
-                $dashboardWasRunning = $true
-            }
-        }
-    }
-}
 $stagingRoot = Join-Path $installRoot (".install-staging-" + [guid]::NewGuid().ToString("N"))
 $stagedApp = Join-Path $stagingRoot "app"
 $oldApp = Join-Path $installRoot "app.previous"
@@ -194,29 +171,48 @@ if ($LASTEXITCODE -ne 0) {
     throw "TokenFleet source validation failed."
 }
 
+# Keep the existing dashboard and login worker running until staging succeeds.
+& $runtimePython -B (Join-Path $stagedApp "tokenfleet_cli.py") --version
+if ($LASTEXITCODE -ne 0) { throw "Staged application self-check failed." }
+$workerWasRunning = $false
+$dashboardWasRunning = $false
+$published = $false
+$movedOriginal = $false
 try {
+if (Test-Path -LiteralPath $workerPython) {
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object {
+        $_.ExecutablePath -ieq $workerPython -and
+        $_.CommandLine -match ('(?i)(?:^|\s)"?' + [regex]::Escape($workerScript) + '"?\s+_worker(?:\s|$)')
+    } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
+        $workerWasRunning = $true
+    }
+}
+if (Test-Path -LiteralPath $dashboardPidPath) {
+    $dashboardPidText = [System.IO.File]::ReadAllText($dashboardPidPath).Trim()
+    $dashboardPid = 0
+    if ([int]::TryParse($dashboardPidText, [ref]$dashboardPid) -and $dashboardPid -gt 0) {
+        $dashboardProcess = Get-Process -Id $dashboardPid -ErrorAction SilentlyContinue
+        if ($null -ne $dashboardProcess -and (Test-Path -LiteralPath $runtimePython)) {
+            $processPath = [System.IO.Path]::GetFullPath($dashboardProcess.Path)
+            if ($processPath -ieq [System.IO.Path]::GetFullPath($runtimePython)) {
+                Stop-Process -Id $dashboardPid -Force -ErrorAction Stop
+                $dashboardWasRunning = $true
+            }
+        }
+    }
+}
     if (Test-Path -LiteralPath $oldApp) {
         Remove-Item -LiteralPath $oldApp -Recurse -Force
     }
     if (Test-Path -LiteralPath $appRoot) {
         Move-Item -LiteralPath $appRoot -Destination $oldApp
+        $movedOriginal = $true
     }
     Move-Item -LiteralPath $stagedApp -Destination $appRoot
-    if (Test-Path -LiteralPath $oldApp) {
-        Remove-Item -LiteralPath $oldApp -Recurse -Force
-    }
-}
-catch {
-    if (-not (Test-Path -LiteralPath $appRoot) -and (Test-Path -LiteralPath $oldApp)) {
-        Move-Item -LiteralPath $oldApp -Destination $appRoot
-    }
-    throw
-}
-finally {
-    if (Test-Path -LiteralPath $stagingRoot) {
-        Remove-Item -LiteralPath $stagingRoot -Recurse -Force
-    }
-}
+    $published = $true
+    & $runtimePython -B (Join-Path $appRoot "tokenfleet_cli.py") --version
+    if ($LASTEXITCODE -ne 0) { throw "Installed application self-check failed." }
 
 $evidenceStart = Join-Path $dataRoot "codex-event-model-start"
 if (-not (Test-Path -LiteralPath $evidenceStart)) {
@@ -272,12 +268,40 @@ if (-not $NoPathUpdate) {
 }
 
 Write-Output "TokenFleet Windows client installed."
-Write-Output "Open a new terminal, then run: tokenfleet connect"
+if (-not (Test-Path -LiteralPath $credentialPath)) {
+    Write-Output "Open a new terminal, then run: tokenfleet connect"
+}
 Write-Output "The one-time code is requested with hidden input and is never placed in command history."
 Write-Output "Desktop and Start Menu shortcuts open the self-healing local statistics page."
 if (-not $NoOpen) {
     Start-Process -FilePath $openLauncher | Out-Null
 }
 elseif ($dashboardWasRunning) {
-    Start-Process -FilePath $runtimePython -ArgumentList @($entrypoint, "_serve") -WindowStyle Hidden | Out-Null
+    Start-Process -FilePath $runtimePython -ArgumentList @("`"$entrypoint`"", "_serve") -WindowStyle Hidden | Out-Null
+}
+
+}
+catch {
+    if ($movedOriginal -and (Test-Path -LiteralPath $oldApp)) {
+        if ($published -and (Test-Path -LiteralPath $appRoot)) {
+            Move-Item -LiteralPath $appRoot -Destination (Join-Path $stagingRoot "failed-app")
+        }
+        if (-not (Test-Path -LiteralPath $appRoot)) {
+            Move-Item -LiteralPath $oldApp -Destination $appRoot
+        }
+    }
+    if (Test-Path -LiteralPath $workerScript) {
+        if ($dashboardWasRunning) {
+            Start-Process -FilePath $runtimePython -ArgumentList @("`"$workerScript`"", "_serve") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        }
+        if ($workerWasRunning) {
+            Start-Process -FilePath $workerPython -ArgumentList @("`"$workerScript`"", "_worker") -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+    throw
+}
+finally {
+    if (Test-Path -LiteralPath $stagingRoot) {
+        Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+    }
 }

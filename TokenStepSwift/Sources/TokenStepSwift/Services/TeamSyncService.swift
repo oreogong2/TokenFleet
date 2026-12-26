@@ -247,11 +247,18 @@ actor TeamSyncService {
         }
     }
 
-    func fetchCommunityRank(
-        serverURL rawServerURL: String,
-        recoverLocalReadFailure: Bool = false,
-        now: Date = Date()
-    ) async throws -> TeamSyncCommunityRank {
+    func fetchPersonalOverview(serverURL: String) async throws -> PersonalOverview {
+        let (data, _, _, _) = try await memberRead(serverURL, personal: true, now: Date())
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let value = try? decoder.decode(PersonalOverview.self, from: data),
+              value.devices.filter({ $0.current }).count == 1,
+              value.months.count == 12 else { throw TeamSyncProtocolError.invalidCommunityRankResponse }
+        return value
+    }
+
+    private func memberRead(_ rawServerURL: String, personal: Bool, now: Date) async throws
+        -> (Data, TeamSyncPersistentState, TeamSyncPersistentState, UInt64) {
         guard credentialStore.isAvailable else {
             throw TeamSyncProtocolError.secureCredentialStorageUnavailable
         }
@@ -289,7 +296,7 @@ actor TeamSyncService {
             deviceSecret: deviceSecret,
             timestamp: Int(now.timeIntervalSince1970),
             nonce: UUID().uuidString.lowercased(),
-            machineFingerprint: state.machineFingerprint
+            machineFingerprint: state.machineFingerprint, personalOverview: personal
         )
         let response: TeamSyncHTTPResponse
         do {
@@ -310,9 +317,18 @@ actor TeamSyncService {
         guard (200...299).contains(response.statusCode) else {
             throw TeamSyncProtocolError.httpStatus(response.statusCode)
         }
+        return (response.data, state, currentState, epoch)
+    }
+
+    func fetchCommunityRank(
+        serverURL rawServerURL: String,
+        recoverLocalReadFailure: Bool = false,
+        now: Date = Date()
+    ) async throws -> TeamSyncCommunityRank {
+        let (bytes, state, currentState, epoch) = try await memberRead(rawServerURL, personal: false, now: now)
         guard let rank = try? JSONDecoder().decode(
             TeamSyncCommunityRank.self,
-            from: response.data
+            from: bytes
         ), rank.isValid else {
             throw TeamSyncProtocolError.invalidCommunityRankResponse
         }

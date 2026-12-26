@@ -18,7 +18,7 @@ TokenFleet 包含原生 macOS 菜单栏 App 和轻量 Windows 参赛端，用来
 
 ## 当前发布方式
 
-> [beta.19 开发预览](docs/UPGRADE-beta.19.md) 增加年度报告、断网恢复和分时估价。开发分支尚未发布，请按正式 Release 安装。
+> [beta.19 开发预览](docs/UPGRADE-beta.19.md) 增加年度报告、健康检查、本人设备明细、趋势对比、断网恢复、分时估价及确认后源码升级。开发分支尚未发布，请按正式 Release 安装。
 
 > **当前发布版本是 beta.18（tag `v0.1.0-beta.18`）。** Mac 和 Windows 增加第三方工具用量识别，改进 Gemini 统计与历史补计。Mac 加快历史页计算，Windows 本机用量可先于社群名次显示。请在原电脑上原位升级，保留连接和数据。新版网页榜单需要管理员另行部署。详见 [beta.18 升级说明](docs/UPGRADE-beta.18.md)。
 > 新成员加入方式请联系社群管理员获取安装指南。

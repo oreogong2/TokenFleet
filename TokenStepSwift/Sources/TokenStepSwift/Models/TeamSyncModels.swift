@@ -208,3 +208,47 @@ struct FileTeamSyncStateStore: TeamSyncStateStoring {
         try FileManager.default.removeItem(at: url)
     }
 }
+
+struct PersonalOverview: Decodable {
+    struct Device: Decodable {
+        let label: String
+        let current: Bool
+        let active: Bool
+        let lastUpload: String?
+        let today, last30, year: String
+    }
+    struct Month: Decodable {
+        let month: Int
+        let current, previous: String?
+    }
+    let through: String
+    let firstDay: String?
+    let devices: [Device]
+    let week, priorWeek, dailyAverage: String
+    let activeDays: Int
+    let cacheTenths: Int?
+    let fastestModel: String?
+    let gain, year, priorYear: String
+    let months: [Month]
+}
+
+struct SourceRelease: Decodable, Equatable, Identifiable {
+    let version: String
+    let commit: String
+    var id: String { commit }
+
+    private static func parts(_ label: String) -> [Int]? {
+        guard label.range(of: #"^\d{1,5}\.\d{1,5}\.\d{1,5}-beta\.\d{1,6}$"#,
+                          options: .regularExpression) != nil else { return nil }
+        let parts = label.replacingOccurrences(of: "-beta.", with: ".").split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 ? parts : nil
+    }
+    var isValid: Bool {
+        Self.parts(version) != nil && commit.utf8.count == 40 &&
+            commit.range(of: #"^[a-f0-9]{40}$"#, options: .regularExpression) != nil
+    }
+    func isNewer(than current: String) -> Bool {
+        guard let old = Self.parts(current), let new = Self.parts(version) else { return false }
+        return old.lexicographicallyPrecedes(new)
+    }
+}
