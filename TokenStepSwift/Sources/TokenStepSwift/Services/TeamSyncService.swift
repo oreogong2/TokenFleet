@@ -508,6 +508,7 @@ actor TeamSyncService {
         snapshot: UsageSnapshot,
         serverURL rawServerURL: String,
         force: Bool = false,
+        networkRestored: Bool = false,
         now: Date = Date()
     ) async throws -> TeamSyncPersistentState {
         let operation = try beginOperation()
@@ -545,7 +546,8 @@ actor TeamSyncService {
             state.nextAttemptAt = nil
             state.lastError = nil
         }
-        if !force, let nextAttemptAt = state.nextAttemptAt, nextAttemptAt > now {
+        let retryOffline = networkRestored && state.lastFailureWasOffline == true
+        if !force, !retryOffline, let nextAttemptAt = state.nextAttemptAt, nextAttemptAt > now {
             return state
         }
 
@@ -662,6 +664,7 @@ actor TeamSyncService {
                 state = committedState
             }
 
+            state.lastFailureWasOffline = nil
             state.lastSyncAt = now
             state.lastError = nil
             state.failureCount = 0
@@ -678,6 +681,7 @@ actor TeamSyncService {
                 throw protocolError
             }
             state.lastError = protocolError.localizedDescription
+            state.lastFailureWasOffline = protocolError == .networkUnavailable
             state.failureCount += 1
             if shouldRetry(protocolError) {
                 state.automaticRetryStopped = false

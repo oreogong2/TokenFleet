@@ -4,8 +4,8 @@ import {
   takeBatchInvitationToken,
   takeJoinCode,
 } from "./join-secret.js";
-import { parseCommunityRoute } from "./community-contract.js?v=rank-365-1";
-import { mountCommunityApp } from "./community-app.js?v=rank-365-1";
+import { parseCommunityRoute } from "./community-contract.js?v=beta19";
+import { mountCommunityApp } from "./community-app.js?v=beta19";
 
 const app = document.querySelector("#app");
 const demoMode = new URLSearchParams(location.search).get("demo") === "1";

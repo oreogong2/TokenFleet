@@ -129,7 +129,10 @@ struct SettingsTeamSyncCard: View {
                     TeamSyncPrivacyChip(text: L("不上传代码与路径"))
                 }
                 HStack {
-                    Text(L("清除连接后保留本机 Token 历史。"))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(L("DeepSeek 仅附每日峰时小计，不传具体时间。"))
+                        Text(L("清除连接后保留本机 Token 历史。"))
+                    }
                         .font(.system(size: 7, weight: .semibold)).foregroundStyle(.secondary)
                     Spacer()
                     Button(role: .destructive) { showsClearConfirmation = true } label: {
@@ -352,6 +355,7 @@ struct SettingsTeamSyncCard: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(Color.tokenInk.opacity(0.62))
                     .fixedSize(horizontal: false, vertical: true)
+                Text(L("DeepSeek 仅附每日峰时小计，不传具体时间。")).font(.caption2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)

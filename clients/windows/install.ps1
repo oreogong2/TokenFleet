@@ -96,6 +96,19 @@ $runtimePython = Join-Path $runtimeRoot "Scripts\python.exe"
 $dashboardPidPath = Join-Path $dataRoot "local-dashboard.pid"
 $actionTokenPath = Join-Path $dataRoot "local-dashboard.token"
 $scheduledTaskWasRegistered = $null -ne (Get-ScheduledTask -TaskName "TokenFleet Community Sync" -ErrorAction SilentlyContinue)
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$runValue = "TokenFleetCommunitySync"
+$loginWasRegistered = $null -ne (Get-ItemPropertyValue -LiteralPath $runKey -Name $runValue -ErrorAction SilentlyContinue)
+$workerPython = Join-Path $installRoot "runtime\Scripts\pythonw.exe"
+$workerScript = Join-Path $installRoot "app\tokenfleet_cli.py"
+if (Test-Path -LiteralPath $workerPython) {
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object {
+        $_.ExecutablePath -ieq $workerPython -and
+        $_.CommandLine -match ('(?i)(?:^|\s)"?' + [regex]::Escape($workerScript) + '"?\s+_worker(?:\s|$)')
+    } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
+    }
+}
 $dashboardWasRunning = $false
 if (Test-Path -LiteralPath $dashboardPidPath) {
     $dashboardPidText = [System.IO.File]::ReadAllText($dashboardPidPath).Trim()
@@ -205,6 +218,12 @@ finally {
     }
 }
 
+$evidenceStart = Join-Path $dataRoot "codex-event-model-start"
+if (-not (Test-Path -LiteralPath $evidenceStart)) {
+    $firstFullDay = [DateTime]::UtcNow.AddHours(8).AddDays(1).ToString("yyyy-MM-dd", [cultureinfo]::InvariantCulture)
+    [System.IO.File]::WriteAllText($evidenceStart, $firstFullDay, [System.Text.Encoding]::ASCII)
+}
+
 $launcher = Join-Path $binRoot "tokenfleet.cmd"
 $entrypoint = Join-Path $appRoot "tokenfleet_cli.py"
 $launcherText = "@echo off`r`n`"$runtimePython`" `"$entrypoint`" %*`r`n"
@@ -214,17 +233,20 @@ $openLauncherText = "@echo off`r`n`"$runtimePython`" `"$entrypoint`" open`r`n"
 [System.IO.File]::WriteAllText($openLauncher, $openLauncherText, [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText((Join-Path $installRoot ".installed"), "source-install-v3`r`n", [System.Text.UTF8Encoding]::new($false))
 
-if ($scheduledTaskWasRegistered) {
+if ($scheduledTaskWasRegistered -or $loginWasRegistered -or (Test-Path -LiteralPath $credentialPath)) {
     $refreshScheduledTask = @'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from tokenfleet.scheduler import register
-register(Path(sys.argv[2]), python_executable=Path(sys.argv[3]))
+from tokenfleet.scheduler import ensure_schedule, launch_worker
+script, python = Path(sys.argv[2]), Path(sys.argv[3])
+if ensure_schedule(script, python, upgrade=True) == "login":
+    launch_worker(script, python)
+    print("Scheduled task unavailable. Using current-user login startup.")
 '@
     & $runtimePython -B -c $refreshScheduledTask $appRoot $entrypoint $runtimePython
     if ($LASTEXITCODE -ne 0) {
-        throw "TokenFleet scheduled sync could not be upgraded to the isolated runtime."
+        Write-Warning "Could not confirm automatic sync. Run tokenfleet status or tokenfleet sync."
     }
 }
 

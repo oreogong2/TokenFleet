@@ -117,3 +117,127 @@ def _run(
     if check and result.returncode != 0:
         raise SchedulerError(f"TokenFleet scheduled sync {operation} failed")
     return result
+
+
+# One fixed value per Windows user. Never use the shell or embed a credential.
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "TokenFleetCommunitySync"
+INTERVAL = 6 * 3600
+
+
+def _worker_command(script: Path, python: Path) -> list[str]:
+    executable = python.with_name("pythonw.exe")
+    if not executable.is_file():
+        raise SchedulerError("找不到当前安装的后台运行环境")
+    return [str(executable), str(script.resolve()), "_worker"]
+
+
+def _run_value(value: str | None = None, *, remove: bool = False) -> str | None:
+    if os.name != "nt":
+        return None
+    import winreg
+    try:
+        if value is not None:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, value)
+            return value
+        access = winreg.KEY_SET_VALUE if remove else winreg.KEY_QUERY_VALUE
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, access) as key:
+            if remove:
+                winreg.DeleteValue(key, RUN_VALUE)
+                return None
+            return winreg.QueryValueEx(key, RUN_VALUE)[0]
+    except FileNotFoundError:
+        if value is None:
+            return None
+        raise SchedulerError("无法写入当前用户登录启动项") from None
+    except OSError:
+        raise SchedulerError("无法访问当前用户登录启动项") from None
+
+
+def fallback_enabled(script: Path, python: Path | None = None) -> bool:
+    value = _run_value()
+    return bool(value and value == subprocess.list2cmdline(
+        _worker_command(script, python or Path(sys.executable))))
+
+
+def clear_fallback() -> None:
+    _run_value(remove=True)
+
+
+def ensure_schedule(script: Path, python: Path | None = None, *, upgrade: bool = False) -> str:
+    python = python or Path(sys.executable)
+    if not upgrade:
+        if fallback_enabled(script, python):
+            return "login"
+        try:
+            if is_registered():
+                return "task"
+        except SchedulerError:
+            # A blocked query should not prevent trying the two registration paths.
+            pass
+    try:
+        register(script, python_executable=python)
+    except SchedulerError:
+        command = subprocess.list2cmdline(_worker_command(script, python))
+        if len(command.encode("utf-16-le")) // 2 >= 260:
+            raise SchedulerError("登录启动路径过长") from None
+        _run_value(command)
+        if not fallback_enabled(script, python):
+            raise SchedulerError("登录启动注册未生效")
+        return "login"
+    if _run_value():
+        clear_fallback()
+    return "task"
+
+
+def schedule_mode(script: Path) -> str:
+    try:
+        if fallback_enabled(script):
+            return "login"
+        return "task" if is_registered() else "manual"
+    except SchedulerError:
+        return "unknown"
+
+
+def launch_worker(script: Path, python: Path | None = None, *, delay: int = 0) -> None:
+    command = _worker_command(script, python or Path(sys.executable))
+    if delay:
+        command += ["--delay", str(delay)]
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        raise SchedulerError("登录启动项已保存，本次后台启动失败") from None
+
+
+def run_worker(script: Path, data: Path, sync, delay: int = 0) -> int:
+    import time
+    import msvcrt
+    data.mkdir(parents=True, exist_ok=True)
+    # OS-owned lock is released even after a crash. Poll for removal during sleep.
+    with (data / "login-sync.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            if error.errno not in (11, 13, 36):
+                raise
+            return 0
+        due = time.time() + delay
+        failures = 0
+        while fallback_enabled(script):
+            remaining = due - time.time()
+            if remaining > 0:
+                time.sleep(min(5, remaining))
+                continue
+            try:
+                sync()
+            except (OSError, RuntimeError, ValueError):
+                failures = min(failures + 1, 7)
+                due = time.time() + min(3600, 60 * 2 ** (failures - 1))
+            else:
+                failures = 0
+                due = time.time() + INTERVAL
+    return 0

@@ -183,11 +183,12 @@ def test_additive_migration_preserves_existing_ledger_schema(tmp_path):
     engine = build_engine(config.attributes['database_url'])
     old_columns = {c['name'] for c in inspect(engine).get_columns('daily_usage')}
     command.upgrade(config, 'head')
-    assert {c['name'] for c in inspect(engine).get_columns('daily_usage')} == old_columns
+    assert {c['name'] for c in inspect(engine).get_columns('daily_usage')} == old_columns | {'deepseek_peak'}
     assert {'source_url', 'source_checked_at', 'effective_basis'} <= {
         c['name'] for c in inspect(engine).get_columns('price_versions')}
     assert 'price_management_credentials' in inspect(engine).get_table_names()
     command.downgrade(config, '9a342e52bb08')
+    assert {c['name'] for c in inspect(engine).get_columns('daily_usage')} == old_columns
     assert 'price_management_credentials' not in inspect(engine).get_table_names()
     engine.dispose()
 

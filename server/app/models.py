@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
+    JSON,
     Boolean,
     CheckConstraint,
     Date,
@@ -426,6 +427,7 @@ class DailyUsage(Base):
     input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
     output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cache_read_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deepseek_peak: Mapped[dict[str, int] | None] = mapped_column(JSON(none_as_null=True))
     cache_write_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
     report_schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
     collector_version: Mapped[str] = mapped_column(String(64), nullable=False)

@@ -23,7 +23,8 @@ from tokenfleet.installation import (
 )
 from tokenfleet.paths import ClientPaths, default_source_home
 from tokenfleet.protocol import ProtocolError
-from tokenfleet.scheduler import SchedulerError, is_registered, register, unregister
+from tokenfleet.scheduler import (SchedulerError, clear_fallback, ensure_schedule,
+                                   launch_worker, run_worker, schedule_mode, unregister)
 from tokenfleet.state import StateError, StateStore
 from tokenfleet.settings import SettingsStore
 from tokenfleet.local_dashboard import dashboard_url, open_dashboard, serve_dashboard
@@ -72,6 +73,8 @@ def _parser() -> argparse.ArgumentParser:
     cursor_delete = cursor_commands.add_parser("delete", help="删除 Cursor 导入归档")
     cursor_delete.add_argument("--json", action="store_true", dest="as_json")
 
+    worker = commands.add_parser("_worker", help=argparse.SUPPRESS)
+    worker.add_argument("--delay", type=int, default=0)
     commands.add_parser("_serve", help=argparse.SUPPRESS)
 
     uninstall = commands.add_parser("uninstall", help="卸载本机客户端和同步凭据")
@@ -132,22 +135,17 @@ def _print_value(value: dict[str, object], *, as_json: bool) -> None:
 
 def _connect(args: argparse.Namespace, paths: ClientPaths) -> int:
     client = _client(paths)
+    print("DeepSeek 分时估价会同步每日峰时用量小计，不含具体使用时间。")
     code = getpass.getpass("一次性接入码（输入不会显示）: ")
     try:
         credential = client.connect(enrollment_token=code)
     finally:
         code = ""  # do not retain the one-time code beyond enrollment
-    schedule_warning: str | None = None
-    try:
-        register(Path(__file__))
-    except SchedulerError:
-        schedule_warning = "设备已连接，但自动同步任务创建失败；请运行 tokenfleet sync 重试。"
     print(f"设备已连接：{credential.device_public_id}")
-    if schedule_warning:
-        print(schedule_warning, file=sys.stderr)
-        return 2
-    if not args.no_initial_sync:
-        summary = client.sync()
+    if args.no_initial_sync:
+        _schedule(0)
+    else:
+        summary = _sync_and_schedule(client)
         print(f"首次同步完成：{summary.buckets} 个日聚合，{summary.total_tokens} Token")
     return 0
 
@@ -158,10 +156,32 @@ def _preview(args: argparse.Namespace, paths: ClientPaths) -> int:
     return 0
 
 
+def _schedule(delay: int) -> None:
+    try:
+        script = Path(__file__)
+        if ensure_schedule(script) == "login":
+            launch_worker(script, delay=delay)
+            print("使用当前用户登录启动，后台每 6 小时同步。", file=sys.stderr)
+    except (SchedulerError, OSError):
+        print("未能确认自动同步，请用 tokenfleet status 检查，仍可手动同步。", file=sys.stderr)
+
+
+def _sync_and_schedule(client: TokenFleetClient):
+    delay = 60
+    try:
+        summary = client.sync()
+        delay = 6 * 3600
+        return summary
+    finally:
+        try:
+            if client.credential_store.exists:
+                _schedule(delay)
+        except (CredentialError, OSError):
+            print("无法确认自动同步状态，请运行 tokenfleet status。", file=sys.stderr)
+
+
 def _sync(args: argparse.Namespace, paths: ClientPaths) -> int:
-    if not is_registered():
-        register(Path(__file__))
-    summary = _client(paths).sync()
+    summary = _sync_and_schedule(_client(paths))
     value = {
         "bucket_count": summary.buckets,
         "total_tokens": summary.total_tokens,
@@ -214,12 +234,14 @@ def _status(args: argparse.Namespace, paths: ClientPaths) -> int:
             rank_summary = "暂时无法读取"
     else:
         rank_summary = "尚未连接"
+    mode = schedule_mode(Path(__file__))
     value = {
         "connected": connected,
         "server": origin,
         "device_public_id": public_id or state.device_public_id,
-        "scheduled_sync": is_registered(),
-        "scheduled_task": TASK_NAME,
+        "scheduled_sync": mode in {"task", "login"},
+        "sync_mode": mode,
+        "scheduled_task": TASK_NAME if mode == "task" else None,
         "last_sync_at": state.last_sync_at,
         "last_sync_attempt_at": state.last_sync_attempt_at,
         "last_sync_error": state.last_sync_error,
@@ -307,6 +329,7 @@ def _uninstall(args: argparse.Namespace, paths: ClientPaths) -> int:
     if not args.yes:
         print("此操作会删除本机 TokenFleet 同步凭据和定时任务。请加 --yes 确认。")
         return 2
+    clear_fallback()
     unregister(ignore_missing=True)
     CredentialStore(paths.credential).clear()
     StateStore(paths.state).clear()
@@ -347,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
             "open-rank": lambda _args, selected: _open_rank(selected),
             "experimental": _experimental,
             "cursor": _cursor,
+            "_worker": lambda args, p: run_worker(Path(__file__), p.data, _client(p).sync, args.delay),
             "_serve": lambda _args, selected: serve_dashboard(selected),
             "uninstall": _uninstall,
         }

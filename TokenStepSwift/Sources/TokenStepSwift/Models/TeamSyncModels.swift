@@ -14,6 +14,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
     var deviceID: String?
     var enrolledAt: Date?
     var lastSyncAt: Date?
+    var lastFailureWasOffline: Bool? = nil
     var lastError: String?
     var failureCount: Int
     var retryPolicyVersion: Int
@@ -32,6 +33,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
         case deviceID = "device_id"
         case enrolledAt = "enrolled_at"
         case lastSyncAt = "last_sync_at"
+        case lastFailureWasOffline = "last_failure_was_offline"
         case lastError = "last_error"
         case failureCount = "failure_count"
         case retryPolicyVersion = "retry_policy_version"
@@ -95,6 +97,7 @@ struct TeamSyncPersistentState: Codable, Equatable {
         deviceID = try container.decodeIfPresent(String.self, forKey: .deviceID)
         enrolledAt = try container.decodeIfPresent(Date.self, forKey: .enrolledAt)
         lastSyncAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncAt)
+        lastFailureWasOffline = try container.decodeIfPresent(Bool.self, forKey: .lastFailureWasOffline)
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         failureCount = try container.decodeIfPresent(Int.self, forKey: .failureCount) ?? 0
         retryPolicyVersion = try container.decodeIfPresent(Int.self, forKey: .retryPolicyVersion) ?? 0

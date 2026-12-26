@@ -10,6 +10,8 @@
 
 > **beta.11 升级提醒：** macOS 与 Windows 的实验 Agent 来源将在升级后默认开启（包括老用户），自动只读扫描新增工具的固定目录，当前版本默认统计最近 365 天；macOS 沿用用户原有统计窗口。个人总量和排行榜普遍上涨属于正常补计。用户可随时在 macOS“设置 → 统计与采集”或 Windows 本机页／`tokenfleet experimental disable` 关闭，beta.11 及后续版本中的显式关闭会永久尊重。Windows 的 ZCode 继续默认采集且不受开关控制；Cursor 仍需主动导入 Usage CSV，Copilot OTel 仍需自行开启 exporter，结果可能显示为 Copilot CLI 或 Copilot Chat。
 
+> beta.19 开发预览新增 DeepSeek 峰时日汇总和 Windows 当前用户登录启动回退，正式安装前请看[兼容顺序及隐私说明](UPGRADE-beta.19.md)。
+
 ## 1. 三套身份不要混在一起
 
 - TokenFleet 的社群身份是“管理员授权的批次 + 唯一昵称参赛者 + 一次性设备码”，不是会员账号，也不是 Codex/Claude 账号。

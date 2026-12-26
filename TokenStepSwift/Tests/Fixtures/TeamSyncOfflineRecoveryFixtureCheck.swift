@@ -206,21 +206,39 @@ struct TeamSyncOfflineRecoveryFixtureCheck {
         let skippedRequestCount = await http.requestCount
         try expect(skippedRequestCount == 1, "A request escaped before backoff elapsed")
 
+        try expect(backoffState.lastFailureWasOffline == true, "offline reason not persisted")
+        let restoredAt = failureTime.addingTimeInterval(5)
         let recoveredState = try await service.synchronize(
             snapshot: snapshot,
             serverURL: "https://team.example.com",
-            now: retryAt
+            networkRestored: true,
+            now: restoredAt
         )
+        try expect(recoveredState.lastFailureWasOffline == nil, "stale offline flag")
         let recoveredRequestCount = await http.requestCount
         try expect(recoveredRequestCount == 2, "Recovery did not retry exactly once")
         try expect(recoveredState.failureCount == 0, "Recovery did not reset failure count")
         try expect(recoveredState.nextAttemptAt == nil, "Recovery left a retry deadline")
         try expect(recoveredState.lastError == nil, "Recovery left an error")
-        try expect(recoveredState.lastSyncAt == retryAt, "Recovery time was not persisted")
+        try expect(recoveredState.lastSyncAt == restoredAt, "Recovery time was not persisted")
         try expect(recoveredState.lastLedgerVersion == 7, "Recovery ledger was not persisted")
         try expect(recoveredState.syncedBucketHashes.count == 1, "Recovered bucket was not committed")
         try await checkLocalKeychainRecovery(stateStore)
         try checkModelPrivacy()
+        let peak = DeepSeekPeak(input: 5, output: 2, read: 3)
+        let peakBucket = TeamSyncDailyBucket(date: "2026-12-28", timezone: "Asia/Shanghai",
+            tool: "Codex", model: "deepseek-flash", inputTokens: 10, outputTokens: 4,
+            cacheReadTokens: 6, cacheWriteTokens: 0, deepseekPeak: peak)
+        let wire = try TeamSyncProtocol.encodedJSON(peakBucket)
+        let peakCopy = try JSONDecoder().decode(TeamSyncDailyBucket.self, from: wire)
+        try expect(peakCopy == peakBucket, "lost peak fields")
+        var legacy = peakBucket
+        legacy.deepseekPeak = nil
+        let legacyData = try TeamSyncProtocol.encodedJSON(legacy)
+        try expect(!String(decoding: legacyData, as: UTF8.self).contains("deepseek_peak"), "legacy wire changed")
+        let before = try TeamSyncProtocol.contentHash(for: legacy)
+        let after = try TeamSyncProtocol.contentHash(for: peakBucket)
+        try expect(before != after, "peak counts omitted from receipt")
         var prior = recoveredState
         var old = try unwrap(TeamSyncProtocol.dailyBuckets(snapshot: snapshot).first, "Missing bucket")
         old.model = "/Users/example/private/weights"

@@ -9,7 +9,7 @@ struct UsageCollectionFileState: Codable, Equatable {
 }
 
 struct UsageCollectionState: Codable, Equatable {
-    var schemaVersion = 7
+    var schemaVersion = 8
     var historyDays: Int
     var includesExperimentalAgentSources: Bool
     var windowDay: String
@@ -236,6 +236,7 @@ enum UsageCollector {
 
         let roots = nativeRoots(homeURL: FileManager.default.homeDirectoryForCurrentUser,
                                 includeExperimental: includeExperimentalAgentSources)
+        _ = modelEvidenceStartDay
         let cacheLoad = loadCache()
         var cache = cacheLoad.cache
         var livePaths = Set<String>()
@@ -364,7 +365,9 @@ enum UsageCollector {
 
         let extra = additionalUsage(homeURL: includeExperimentalAgentSources ? FileManager.default.homeDirectoryForCurrentUser : nil,
                                     cutoff: sourceCutoff, proxy: ccSwitch.records, performanceRecorder: performanceRecorder)
-        let nativeRecords = codex.records + claude.records
+        // Avoid building a combined copy of the two largest arrays when no proxy
+        // rows need matching. The aggregate consumes each source lazily, in order.
+        let nativeRecords = ccSwitch.records.isEmpty ? [] : codex.records + claude.records
         let deduped = deduplicateCrossSource(
             nativeRecords: nativeRecords,
             proxyRecords: ccSwitch.records
@@ -372,14 +375,15 @@ enum UsageCollector {
         if includeCCSwitchProxyUsage {
             ccSwitch.source = sourceInfo(ccSwitch.source, annotatedWith: deduped)
         }
-        let records = recordsInHistoryWindow(
-            [deduped.records, zCode.records, hermes.records, workBuddy.records, codeBuddy.records, qoder.records,
+        let today = calendar.startOfDay(for: Date())
+        let first = calendar.date(byAdding: .day, value: 1 - max(1, historyDays), to: today) ?? today
+        let days = dayFormatter.string(from: first)...dayFormatter.string(from: today)
+        let groups = (ccSwitch.records.isEmpty ? [codex.records, claude.records] : [deduped.records]) +
+            [zCode.records, hermes.records, workBuddy.records, codeBuddy.records, qoder.records,
              kimi.records, openCode.records, grok.records, qwen.records, cursor.records, cline.records, copilot.records,
              copilotOTel.records, antigravity.records, droid.records, dsh.records, pi.records, openClaw.records,
-             extra.keys.sorted().flatMap { extra[$0]?.records ?? [] }].flatMap { $0 },
-            historyDays: historyDays,
-            now: Date()
-        )
+             extra.keys.sorted().flatMap { extra[$0]?.records ?? [] }]
+        let records = groups.lazy.joined().filter { days.contains($0.date) }
         return aggregate(
             records: records,
             sources: [
@@ -1705,6 +1709,28 @@ enum UsageCollector {
         )
     }
 
+    // A model is part of the server natural key. Relabelling a previously
+    // uploaded "unknown" bucket without its old receipt would double-count it.
+    private static let modelEvidenceStartDay: String? = {
+        let marker = AppPaths.settingsJSON.deletingLastPathComponent()
+            .appendingPathComponent("codex-event-model-start")
+        do {
+            if !FileManager.default.fileExists(atPath: marker.path) {
+                let next = calendar.date(byAdding: .day, value: 1, to: Date())!
+                try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(dayFormatter.string(from: next).utf8).write(to: marker, options: .withoutOverwriting)
+            }
+            let start = try String(contentsOf: marker, encoding: .utf8)
+            return ServerTokenPriceCatalog.validDay(start) ? start : nil
+        } catch { return nil }
+    }()
+
+    private static func eventModel(_ current: String, timestamp: String?, candidate: String?) -> String {
+        guard current == "unknown", let candidate, let timestamp, let day = dayString(fromISO: timestamp),
+              let start = modelEvidenceStartDay, day >= start else { return current }
+        return modelKey(candidate)
+    }
+
     private static func scanCodexSessionTail(
         at path: URL,
         fromOffset offset: UInt64,
@@ -1757,7 +1783,8 @@ enum UsageCollector {
                         CodexTokenEvent(
                             timestamp: timestamp,
                             timestampEpoch: timestamp.flatMap(parseISO)?.timeIntervalSince1970,
-                            model: currentModel,
+                            model: eventModel(currentModel, timestamp: timestamp,
+                                candidate: info["model"] as? String ?? payload?["model"] as? String),
                             cumulativePresent: info.keys.contains("total_token_usage"),
                             cumulative: (info["total_token_usage"] as? [String: Any]).map(normalizeCodexUsage),
                             last: (info["last_token_usage"] as? [String: Any]).map(normalizeCodexUsage),
@@ -2189,7 +2216,8 @@ enum UsageCollector {
                         CodexTokenEvent(
                             timestamp: timestamp,
                             timestampEpoch: timestamp.flatMap(parseISO)?.timeIntervalSince1970,
-                            model: currentModel,
+                            model: eventModel(currentModel, timestamp: timestamp,
+                                candidate: info["model"] as? String ?? payload?["model"] as? String),
                             cumulativePresent: cumulativePresent,
                             cumulative: cumulative,
                             last: last,
@@ -2905,7 +2933,6 @@ enum UsageCollector {
             "provider_id",
             "model",
             "request_model",
-            "pricing_model",
             "input_tokens",
             "output_tokens",
             "cache_read_tokens",
@@ -2921,12 +2948,16 @@ enum UsageCollector {
             )
         }
         guard availableColumns.contains("data_source") else {
+            if sqliteJSONRows(database: database, query: "select 1 as present from proxy_request_logs limit 1")?.isEmpty == true {
+                return CollectorResult(records: [], source: SourceInfo(status: "missing_valid_rows", files: 1, records: 0))
+            }
             return CollectorResult(
                 records: [],
                 source: SourceInfo(status: "schema_missing_data_source", files: 1, records: 0)
             )
         }
 
+        let pricingColumn = availableColumns.contains("pricing_model") ? "pricing_model" : "null"
         let sessionColumn = availableColumns.contains("session_id") ? "session_id" : "null"
         let inputSemanticsColumn = availableColumns.contains("input_token_semantics")
             ? "coalesce(input_token_semantics, 0)"
@@ -2938,7 +2969,7 @@ enum UsageCollector {
             data_source,
             created_at,
             app_type,
-            coalesce(nullif(pricing_model, ''), nullif(model, ''), nullif(request_model, ''), 'unknown') as display_model,
+            coalesce(nullif(\(pricingColumn), ''), nullif(model, ''), nullif(request_model, ''), 'unknown') as display_model,
             coalesce(input_tokens, 0) as input_tokens,
             coalesce(output_tokens, 0) as output_tokens,
             coalesce(cache_read_tokens, 0) as cache_read_tokens,
@@ -6468,7 +6499,7 @@ enum UsageCollector {
         return abs(lhs - rhs) <= tolerance
     }
 
-    private static func aggregate(records: [UsageRecord], sources: [String: SourceInfo], pricing: TokenPriceCatalogCache.Context? = TokenPricingCatalog.context) -> UsageSnapshot {
+    private static func aggregate(records: some Sequence<UsageRecord>, sources: [String: SourceInfo], pricing: TokenPriceCatalogCache.Context? = TokenPricingCatalog.context) -> UsageSnapshot {
         let pricingVersion = pricing?.pricingVersion ?? "server-usd-v1:unavailable"
         var daily = [String: DailyAccumulator]()
         var rhythms = [String: RhythmAccumulator]()
@@ -6476,16 +6507,24 @@ enum UsageCollector {
         var tools = [String: UsageAccumulator]()
         var models = [ModelKey: UsageAccumulator]()
 
+        var safeModels = [String: String]()
         for originalRecord in records {
             var record = originalRecord
             // Normalize again at the aggregation boundary so records decoded
             // from an older CollectorCache cannot bypass current natural-key
             // safety rules.
-            record.model = modelKey(record.model)
-            daily[record.date, default: DailyAccumulator(date: record.date)]
-                .add(record: record)
+            if let known = safeModels[record.model] {
+                record.model = known
+            } else {
+                let safe = modelKey(record.model)
+                if safeModels.count < 2048 { safeModels[record.model] = safe }
+                record.model = safe
+            }
             let recordHour = record.timestampEpoch.map(hour(fromEpoch:))
                 ?? hour(fromISO: record.timestamp)
+            daily[record.date, default: DailyAccumulator(date: record.date)]
+                .add(record: record, hour: record.source == .cursor && record.timestamp == record.date
+                    ? nil : recordHour)
             if let hour = recordHour {
                 rhythms[record.date, default: RhythmAccumulator(date: record.date)]
                     .add(tokens: record.usage.totalTokens, hour: hour)
@@ -6505,11 +6544,12 @@ enum UsageCollector {
             .map { item in
                 // Price the same complete day/tool/model buckets submitted to the server.
                 // Source invoice values remain in raw records but are not estimate inputs.
-                let estimates = item.atomicUsage.compactMap { row in
+                let rows = item.atomicUsage
+                let estimates = rows.compactMap { row in
                     pricing?.catalog.estimate(tool: row.tool, model: row.model,
                         usage: TokenPricingUsage(inputTokens: row.inputTokens, outputTokens: row.outputTokens,
                             cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens,
-                            totalTokens: row.totalTokens, breakdownComplete: row.breakdownComplete),
+                            totalTokens: row.totalTokens, breakdownComplete: row.breakdownComplete, deepseekPeak: row.deepseekPeak),
                         date: item.date, pricingVersion: pricingVersion)
                 }
                 let pricedTokens = estimates.map(\.pricedTokens).reduce(0, +)
@@ -6517,7 +6557,7 @@ enum UsageCollector {
                     date: item.date,
                     tools: item.tools,
                     models: item.models,
-                    atomicUsage: item.atomicUsage,
+                    atomicUsage: rows,
                     omittedIncompleteTokens: item.omittedIncompleteTokens,
                     omittedIncompleteBucketCount: item.omittedIncompleteBucketCount,
                     totalTokens: item.totalTokens,
@@ -7458,16 +7498,14 @@ private struct CollectorResult {
     }
 
     var inputBytes: UInt64 {
-        let recordURLs = records.compactMap { record -> URL? in
-            guard let path = record.sourcePath else { return nil }
-            return URL(fileURLWithPath: path)
+        // One log may contain thousands of records. Standardize each path only once.
+        var paths = Set(inputURLs.lazy.map { $0.path })
+        for record in records {
+            if let path = record.sourcePath { paths.insert(path) }
         }
-        let uniqueURLs = Dictionary(
-            grouping: inputURLs + recordURLs,
-            by: { $0.standardizedFileURL.path }
-        ).compactMap { $0.value.first }
-        return uniqueURLs.reduce(into: UInt64(0)) { total, url in
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+        let uniquePaths = Set(paths.lazy.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        return uniquePaths.reduce(into: UInt64(0)) { total, path in
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
                   let size = attributes[.size] as? NSNumber
             else {
                 return
@@ -8705,11 +8743,11 @@ private struct DailyAccumulator {
     var pricedTokens = 0
     var unpricedTokens = 0
 
-    mutating func add(record: UsageRecord) {
+    mutating func add(record: UsageRecord, hour: Int?) {
         tools[record.tool, default: 0] += record.usage.totalTokens
         models[record.model, default: 0] += record.usage.totalTokens
         atomic[ModelKey(tool: record.tool, model: record.model), default: DailyAtomicAccumulator()]
-            .add(record.usage)
+            .add(record.usage, model: record.model, day: record.date, hour: hour)
         totalTokens += record.usage.totalTokens
     }
 
@@ -8737,6 +8775,7 @@ private struct DailyAccumulator {
                 cacheReadTokens: counts.cacheReadInputTokens,
                 cacheWriteTokens: counts.cacheCreationInputTokens,
                 totalTokens: counts.totalTokens,
+                deepseekPeak: accumulator.peak,
                 breakdownComplete: accumulator.breakdownComplete
             )
         }
@@ -8754,7 +8793,10 @@ private struct DailyAtomicAccumulator {
     var omittedTokens = 0
     var omittedRecords = 0
 
-    mutating func add(_ counts: TokenUsageCounts) {
+    var peak: DeepSeekPeak?
+    var missingTime = false
+
+    mutating func add(_ counts: TokenUsageCounts, model: String, day: String, hour: Int?) {
         if counts.accountingIncomplete == true {
             breakdownComplete = false
             omittedTokens += counts.totalTokens
@@ -8767,6 +8809,18 @@ private struct DailyAtomicAccumulator {
             return
         }
         usage.add(counts)
+        guard !missingTime, DeepSeekPeak.models.contains(model.lowercased()) else { return }
+        guard let expensive = DeepSeekPeak.isPeak(day: day, hour: hour) else {
+            peak = nil
+            missingTime = true
+            return
+        }
+        if peak == nil { peak = DeepSeekPeak() }
+        if expensive {
+            peak?.input += max(0, counts.inputTokens - counts.cacheReadInputTokens - counts.cacheCreationInputTokens)
+            peak?.output += counts.outputTokens
+            peak?.read += counts.cacheReadInputTokens
+        }
     }
 }
 

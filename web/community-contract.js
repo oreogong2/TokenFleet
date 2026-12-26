@@ -2,7 +2,7 @@ import {
   compareTokenValues,
   formatMicrounitAmount,
   toTokenBigInt,
-} from "./server-adapter.js?v=rank-365-1";
+} from "./server-adapter.js?v=beta19";
 
 export const PUBLIC_PERIODS = Object.freeze([
   ["today", "今天"],
@@ -21,7 +21,7 @@ export const PUBLIC_METRICS = Object.freeze([
   ["cost", "估算费用"],
 ]);
 
-const PERIOD_KEYS = new Set(PUBLIC_PERIODS.map(([value]) => value));
+const PERIOD_KEYS = new Set([...PUBLIC_PERIODS.map(([value]) => value), "year", "last_year"]);
 const METRIC_KEYS = new Set(PUBLIC_METRICS.map(([value]) => value));
 const SAFE_PUBLIC_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const CURRENCY = /^[A-Z]{3}$/;
@@ -354,6 +354,8 @@ export function normalizePublicMemberDetail(payload = {}) {
   if (!participant) return null;
   return {
     ...participant,
+    startDate: text(payload.start_date),
+    endDate: text(payload.end_date),
     mixedTimezones: payload.mixed_timezones === true,
     timezoneWarning: text(payload.timezone_warning),
   };

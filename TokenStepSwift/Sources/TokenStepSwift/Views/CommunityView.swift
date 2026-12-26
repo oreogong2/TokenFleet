@@ -126,6 +126,13 @@ struct CommunityView: View {
                     .frame(height: 30)
                     .background(Color.tokenGreen, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else {
+                Button(L("年度报告")) {
+                    appState.openCommunityLeaderboard(isScreenshotRendering: isScreenshotRendering, yearReport: true)
+                }
+                .font(.system(size: 10, weight: .bold))
+                .buttonStyle(.bordered)
+                .disabled(appState.communityLeaderboardURL(isScreenshotRendering: isScreenshotRendering) == nil
+                          || appState.isOpeningCommunityLeaderboard)
                 Button {
                     appState.openCommunityLeaderboard(isScreenshotRendering: isScreenshotRendering)
                 } label: {

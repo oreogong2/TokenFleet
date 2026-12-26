@@ -136,6 +136,21 @@ struct CCSwitchProxyFixtureCheck {
         )
         try assertEqual(legacySnapshot.totals.tokens, 0, "legacy total tokens")
 
+        try runSQLite(database: legacyDatabase, sql: """
+            delete from proxy_request_logs;
+            alter table proxy_request_logs drop column pricing_model;
+            """)
+        let noRows = UsageCollector.collectCCSwitchProxyUsageSnapshot(databaseURL: legacyDatabase)
+        try assertEqual(noRows.sources["CC Switch Proxy"]?.status, "missing_valid_rows", "empty legacy table")
+        try runSQLite(database: legacyDatabase, sql: """
+            alter table proxy_request_logs add column data_source text;
+            insert into proxy_request_logs (request_id, provider_id, app_type, model, input_tokens,
+                status_code, created_at, data_source) values
+                ('a','p','codex','model-a',10,200,1717203600,'proxy'),
+                ('b','p','codex','model-b',90,200,1717203600,'session_log');
+            """)
+        let older = UsageCollector.collectCCSwitchProxyUsageSnapshot(databaseURL: legacyDatabase)
+        try assertEqual(older.totals.tokens, 10, "proxy without pricing_model must exclude mirrored sessions")
         let largeDatabase = try makeFixtureDatabase(rowsSQL: largeRowsSQL)
         defer {
             try? FileManager.default.removeItem(at: largeDatabase.deletingLastPathComponent())

@@ -2,7 +2,7 @@ import {
   PUBLIC_PERIODS,
   isHttpsPublicUrl,
   sanitizePublicFilters,
-} from "./community-contract.js?v=rank-365-1";
+} from "./community-contract.js?v=beta19";
 import { createQrMatrix } from "./qr-code.js";
 import { formatTokenCount, toTokenBigInt } from "./server-adapter.js";
 

@@ -149,6 +149,7 @@ def _identity_error(client: TokenFleetClient) -> str | None:
 def dashboard_data(
     paths: ClientPaths, client: TokenFleetClient, *, include_rank: bool = True
 ) -> dict[str, Any]:
+    from .scheduler import schedule_mode
     identity_error = _identity_error(client)
     settings = SettingsStore(paths.settings).load()
     collection = client.preview(history_days=DEFAULT_HISTORY_DAYS)
@@ -167,6 +168,7 @@ def dashboard_data(
     state = client.state_store.load()
     return {
         "sync": {
+            "mode": schedule_mode(Path(__file__).resolve().parent.parent / "tokenfleet_cli.py"),
             "last_success_at": state.last_sync_at,
             "last_attempt_at": state.last_sync_attempt_at,
             "last_error": state.last_sync_error or identity_error,
@@ -331,6 +333,18 @@ def dashboard_handler_class(
                 return
             if length < 0:
                 self._send_json(400, {"error": "请求长度无效"})
+                return
+            if self.path == "/api/annual":
+                if length != 2 or self.rfile.read(length) != b"{}":
+                    self._send_json(400, {"error": "请求字段无效"})
+                    return
+                try:
+                    if not webbrowser.open(client_factory(paths).annual_url(), new=2):
+                        raise RuntimeError()
+                except (OSError, RuntimeError, webbrowser.Error):
+                    self._send_json(400, {"error": "请先确认今天已上榜，或从公开榜点昵称查看年度报告"})
+                    return
+                self._send_json(200, {"opened": True})
                 return
             if self.path == "/api/devices/add-code":
                 if length != 2 or self.rfile.read(length) != b"{}":

@@ -824,6 +824,16 @@ def _supports_codex_fork_boundary(version: Any) -> bool:
     except ValueError: return False
 
 
+def _model_evidence_start() -> str | None:
+    # The installer marks the first full local accounting day on this version.
+    # Older unknown buckets keep their keys, including on later upgrades.
+    marker = Path(__file__).resolve().parents[2] / "data" / "codex-event-model-start"
+    try:
+        return date.fromisoformat(marker.read_text(encoding="ascii")).isoformat()
+    except (OSError, ValueError):
+        return None
+
+
 def _scan_codex(path: Path) -> CodexScan:
     session_id: str | None = None
     created_at: datetime | None = None
@@ -842,6 +852,7 @@ def _scan_codex(path: Path) -> CodexScan:
         if path.suffix == '.zst': corrupt_compressed = True
         if not saw_own_boundary: unsafe_prefix = True
     model = "unknown"
+    evidence_start = _model_evidence_start()
     events: list[CodexEvent] = []
     for obj in _json_lines(
         path,
@@ -892,10 +903,14 @@ def _scan_codex(path: Path) -> CodexScan:
             if 'total_token_usage' not in info and info.get('last_token_usage') is None:
                 continue
         last_raw = info.get("last_token_usage")
+        stamp = _parse_time(obj.get("timestamp"))
+        event_model = model
+        if model == "unknown" and evidence_start and (_day(stamp) or "") >= evidence_start:
+            event_model = _model(info.get("model") or payload.get("model"))
         events.append(
             CodexEvent(
-                timestamp=_parse_time(obj.get("timestamp")),
-                model=model,
+                timestamp=stamp,
+                model=event_model,
                 cumulative_present="total_token_usage" in info,
                 cumulative=_normalize_codex(cumulative_raw),
                 cumulative_raw_total=_raw_usage_total(cumulative_raw),
@@ -1036,7 +1051,7 @@ def _codex_records(
             if identity in seen:
                 continue
             seen.add(identity)
-            records.append(UsageRecord(day, "Codex", event.model, event.last))
+            records.append(UsageRecord(day, "Codex", event.model, event.last, event.timestamp))
         return records, skipped, incomplete
 
     previous: UsageCounts | None = None
@@ -1078,7 +1093,7 @@ def _codex_records(
                 # The accounting event may follow context-only notifications on
                 # another day/model. Only the first positive counter was charged
                 # as inherited usage by the old collector; later duplicates were not.
-                records.append(UsageRecord(day, "Codex", event.model, UsageCounts()))
+                records.append(UsageRecord(day, "Codex", event.model, UsageCounts(), event.timestamp))
             continue
         is_reset = False
         if previous is not None and current.total < previous.total:
@@ -1116,7 +1131,7 @@ def _codex_records(
             mark_incomplete(event)
             skipped += 1
             continue
-        records.append(UsageRecord(day, "Codex", event.model, counts))
+        records.append(UsageRecord(day, "Codex", event.model, counts, event.timestamp))
     return records, skipped, incomplete
 
 
@@ -1223,7 +1238,7 @@ def _collect_claude(
                 identity = f"line:{os.fspath(path)}:{line_number}"
             stop_reason = message.get("stop_reason")
             candidate = _ClaudeCandidate(
-                UsageRecord(day, "Claude Code", _model(message.get("model")), counts),
+                UsageRecord(day, "Claude Code", _model(message.get("model")), counts, timestamp),
                 timestamp,
                 isinstance(stop_reason, str) and bool(stop_reason.strip()),
                 line_number,
@@ -1461,7 +1476,7 @@ def _collect_zcode(
             continue
         if counts.total <= 0 or day is None:
             continue
-        records.append(UsageRecord(day, "ZCode", model, counts))
+        records.append(UsageRecord(day, "ZCode", model, counts, timestamp))
 
     diagnostics.exact_records["ZCode"] = len(records)
     diagnostics.zcode_status = "ok" if records else "missing_valid_rows"
@@ -2579,7 +2594,7 @@ def _collect_cursor(archive_path: Path) -> _SourceResult:
                 "Cursor",
                 model,
                 counts,
-                timestamp,
+                _parse_time(str(raw.get("timestamp", ""))),
                 "cursor-csv:" + hashlib.sha256(key.encode("utf-8")).hexdigest(),
                 source_path=os.fspath(archive_path),
                 data_source="cursor_usage_csv",
@@ -3775,11 +3790,32 @@ def _collect_openclaw(roots: list[Path], cutoff: datetime) -> _SourceResult:
     )
 
 
+def _peak_hour(record: UsageRecord) -> bool | None:
+    # 01–04 and 06–10 UTC. Weekends and Chinese public holidays are off-peak.
+    if not "2026-12-26" <= record.day <= "2027-12-31":
+        return None
+    day = date.fromisoformat(record.day)
+    md = day.month * 100 + day.day
+    holiday = day.year == 2027 and (md <= 103 or 205 <= md <= 213 or 403 <= md <= 405
+                                    or 501 <= md <= 505 or md in (609, 915) or 1001 <= md <= 1007)
+    if holiday or day.weekday() >= 5:
+        return False
+    stamp = record.timestamp
+    if stamp is None or stamp.utcoffset() is None:
+        return None
+    local = stamp.astimezone(SHANGHAI)
+    if local.date() != day:
+        return None
+    return 9 <= local.hour < 12 or 14 <= local.hour < 18
+
+
 def _aggregate(
     records: Iterable[UsageRecord],
     *,
     excluded_keys: set[tuple[str, str, str]] | None = None,
 ) -> list[dict[str, Any]]:
+    from .protocol import DEEPSEEK_MODELS, PEAK_FIELDS
+    peak: dict[tuple[str, str, str], list[int] | None] = {}
     excluded_keys = excluded_keys or set()
     totals: dict[tuple[str, str, str], list[int]] = {}
     for record in records:
@@ -3789,6 +3825,14 @@ def _aggregate(
         if key in excluded_keys:
             continue
         components = record.counts.bucket_components()
+        if key[2].lower() in DEEPSEEK_MODELS:
+            subtotal = peak.setdefault(key, [0, 0, 0])
+            expensive = _peak_hour(record)
+            if expensive is None:
+                peak[key] = None
+            elif expensive and subtotal is not None:
+                for i in range(3):
+                    subtotal[i] += components[i]
         accumulator = totals.setdefault(key, [0, 0, 0, 0])
         for index, value in enumerate(components):
             accumulator[index] += value
@@ -3808,5 +3852,8 @@ def _aggregate(
             "cache_write_tokens": values[3],
             "completeness": "exact",
         }
+        subtotal = peak.get((day, tool, model))
+        if subtotal is not None:
+            bucket["deepseek_peak"] = dict(zip(PEAK_FIELDS, subtotal))
         buckets.append(validate_bucket(bucket))
     return buckets

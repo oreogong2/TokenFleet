@@ -208,3 +208,42 @@ body.community-mode:has(.rank-view)::before { display:none; }
   .rank-view .rank-rate-body tr td:last-child { grid-column:1/-1; }
   .rank-view .community-model-summary strong { white-space:normal; word-break:break-word; }
 }
+
+/* The annual page is a single ledger. Columns follow calendar months. */
+.rank-view .community-header nav .yr-entry {background:#1d774f;color:white;padding:9px 14px;border-radius:6px}
+.yr-page {max-width:1000px;font-variant-numeric:tabular-nums}
+.yr-page .yr-heading,.yr-head,.yr-total {display:flex;justify-content:space-between;align-items:center;gap:16px}
+.yr-heading {margin:32px 0 20px}
+.yr-heading h1 {font-size:clamp(22px,3vw,36px);margin:0;letter-spacing:-.035em}
+.yr-heading nav {display:flex;flex-shrink:0}
+.yr-heading nav a {color:#1d774f;border:1px solid #1d774f;padding:6px 16px;text-decoration:none;font-size:14px}
+.yr-heading nav a:first-child {border-radius:6px 0 0 6px}
+.yr-heading nav a:last-child {border-radius:0 6px 6px 0}
+.yr-heading [aria-current] {background:#1d774f;color:white}
+.yr-paper {padding:clamp(20px,4vw,48px);border:1px solid var(--line);border-top:5px solid #1d774f;border-radius:10px;background:#fffdf7;color:#17211c}
+.yr-paper h2,.yr-paper h3,.yr-paper p,.yr-facts dd {margin:0}
+.yr-head h2 {font-size:26px;overflow-wrap:anywhere}
+.yr-paper p,.yr-facts dt,.yr-total {font-size:14px;line-height:1.6;color:#53645c}
+.yr-total {margin:26px 0;padding:22px 0;border-block:1px solid var(--line)}
+.yr-total div:last-child {text-align:right;flex-shrink:0}
+.yr-total strong {display:block;font:700 clamp(30px,6vw,66px)/1.25 "Avenir Next",system-ui;color:#1d774f;letter-spacing:-.045em;overflow-wrap:anywhere}
+.yr-total div:last-child strong {color:#17211c}
+.yr-chart {display:grid;grid-template-columns:repeat(12,1fr);gap:clamp(4px,1.1vw,16px);margin:20px 0 10px}
+.yr-chart button {min-width:0;border:0;padding:0;color:#53645c;background:none;font-size:13px;cursor:pointer}
+.yr-chart button svg {display:block;width:100%;height:clamp(108px,18vw,185px);fill:#22835b;background:repeating-linear-gradient(to bottom,#e1e8dc 0 1px,transparent 1px 25%);border-bottom:1px solid #a1b5a6;margin-bottom:6px}
+.yr-chart button:is(:hover,:focus-visible,[aria-pressed=true]) svg {fill:#d66336}
+.yr-chart button:disabled {opacity:.4;cursor:default}
+.yr-readout {font-size:14px;color:#1d774f}
+.yr-facts {display:grid;grid-template-columns:repeat(3,1fr);gap:0 22px;margin:24px 0}
+.yr-facts div {padding:18px 0;border-top:1px solid var(--line);min-width:0}
+.yr-facts dd {font-size:clamp(16px,1.9vw,22px);font-weight:600;overflow-wrap:anywhere}
+.yr-facts div:last-child dd {font-size:16px;line-height:1.55}
+@media(max-width:680px) {
+  .yr-head,.yr-heading {flex-wrap:wrap}
+  .yr-heading nav a {padding:5px 9px}
+  .yr-facts {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .yr-chart button {font-size:11px}
+  .yr-chart button span {white-space:nowrap}
+  .yr-page .community-header nav,.rank-profile .community-header nav {flex-wrap:wrap;justify-content:flex-end}
+  .yr-page .yr-total strong {font-size:clamp(23px,6.5vw,36px)}
+}

@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import Foundation
 import UniformTypeIdentifiers
 
@@ -79,6 +80,44 @@ final class AppState: ObservableObject {
     private var timer: Timer?
     private var foregroundTimer: Timer?
     private var teamSyncTimer: Timer?
+    private var pathMonitor: NWPathMonitor?
+    private var wakeObserver: NSObjectProtocol?
+    private var recoveryTask: Task<Void, Never>?
+    private var lastRecovery: Date?
+    private var recoveryDevice: String?
+
+    private func observeConnectivity() {
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in self?.scheduleOfflineRecovery() }
+        }
+        monitor.start(queue: DispatchQueue(label: "TokenFleet.network", qos: .utility))
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.scheduleOfflineRecovery() }
+        }
+    }
+
+    private func scheduleOfflineRecovery() {
+        guard let state = teamSyncState, settings.teamSyncEnabled, state.isEnrolled,
+              !state.automaticRetryStopped, state.lastFailureWasOffline == true else { return }
+        recoveryTask?.cancel()
+        let delay = max(3, 60 - Date().timeIntervalSince(lastRecovery ?? .distantPast))
+        recoveryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(min(delay, 60) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.settings.teamSyncEnabled,
+                  self.pathMonitor?.currentPath.status == .satisfied,
+                  self.teamSyncState?.devicePublicID == state.devicePublicID,
+                  self.teamSyncState?.lastFailureWasOffline == true,
+                  self.teamSyncState?.automaticRetryStopped == false else { return }
+            self.lastRecovery = Date()
+            self.recoveryDevice = state.devicePublicID
+            self.syncTeamUsage(force: false)
+        }
+    }
     private var initialUsageRefreshTask: Task<Void, Never>?
     private var teamSyncStateLoadTask: Task<Void, Never>?
     private var pendingInitialRankRefresh = false
@@ -141,6 +180,7 @@ final class AppState: ObservableObject {
         fixedCommunityServerOrigin = communityServerOrigin
         loadSettings()
         startSnapshotLoad()
+        observeConnectivity()
         loadInitialTeamSyncState() // Schedules the sync timer after loading the enrollment.
         scheduleInitialUsageRefresh()
         applyDefaultAutostartIfNeeded()
@@ -150,6 +190,9 @@ final class AppState: ObservableObject {
     }
 
     deinit {
+        pathMonitor?.cancel()
+        recoveryTask?.cancel()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         timer?.invalidate()
         foregroundTimer?.invalidate()
         teamSyncTimer?.invalidate()
@@ -294,7 +337,7 @@ final class AppState: ObservableObject {
         )
     }
 
-    func openCommunityLeaderboard(isScreenshotRendering: Bool) {
+    func openCommunityLeaderboard(isScreenshotRendering: Bool, yearReport: Bool = false) {
         guard !isScreenshotRendering,
               !isOpeningCommunityLeaderboard,
               let normalPublicURL = communityLeaderboardURL(
@@ -317,7 +360,7 @@ final class AppState: ObservableObject {
                           serverURL: fixedCommunityServerOrigin.absoluteString,
                           isEnrolled: true,
                           isScreenshotRendering: false,
-                          grant: grant.grant
+                          grant: grant.grant, annualMember: yearReport ? grant.publicID : nil
                       )
                 else {
                     throw TeamSyncProtocolError.operationCancelled
@@ -353,6 +396,7 @@ final class AppState: ObservableObject {
             credentialStorageAvailable = available
             guard !isTeamSyncing, teamSyncState == nil else { return }
             teamSyncState = loadedState
+            scheduleOfflineRecovery()
             if teamSyncState?.isEnrolled != true {
                 communityRank = nil
                 additionalDeviceCode = nil
@@ -502,6 +546,7 @@ final class AppState: ObservableObject {
                 syncTeamUsage(force: false)
             } else if pendingSync.deferUntilNextRequest() {
                 configureTeamSyncTimer()
+                if recoveryDevice != nil { scheduleOfflineRecovery() }
             }
             isRefreshing = false
             if pendingRefreshAfterCurrent {
@@ -867,6 +912,8 @@ final class AppState: ObservableObject {
             return
         }
         isTeamSyncing = true
+        let restored = recoveryDevice == device
+        recoveryDevice = nil
         if force { teamSyncActionError = nil }
         Task {
             defer {
@@ -888,7 +935,8 @@ final class AppState: ObservableObject {
                 let state = try await TeamSyncService.live.synchronize(
                     snapshot: snapshotToSync,
                     serverURL: fixedCommunityServerOrigin.absoluteString,
-                    force: force
+                    force: force,
+                    networkRestored: restored
                 )
                 teamSyncState = state
                 teamSyncActionError = nil

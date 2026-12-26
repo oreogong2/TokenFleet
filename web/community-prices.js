@@ -16,7 +16,8 @@ export function publicRateRows(catalog) {
     typeof row?.model === "string" && row.model && typeof row.tool === "string" &&
     /^[A-Z]{3}$/.test(row.currency) && day.test(row.effective_from)
   ).map((row) => ({
-    model: row.model, tool: row.tool === "*" ? "通用" : row.tool,
+    model: row.model, tool: row.pricing_note === "DeepSeek peak v1 / off-peak 50%"
+      ? "峰时标准价，谷时半价" : row.tool === "*" ? "通用" : row.tool,
     currency: row.currency, effective: row.effective_from,
     rates: ["input", "output", "cache_read", "cache_write"].map(key => rate(row[`${key}_per_million`])),
   })).sort((a, b) => a.model.localeCompare(b.model) || a.tool.localeCompare(b.tool) ||

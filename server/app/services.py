@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from .models import DailyUsage, Device, Organization, PriceVersion, new_id, utcnow
 from .schemas import DailyUsageReport, UsageBucket
+from . import deepseek
 from .pricing import find_price, load_prices
 
 USAGE_NATURAL_KEY_COLUMNS = [
@@ -54,6 +55,15 @@ def derived_cost_microunits(bucket: UsageBucket, price: PriceVersion) -> int | N
                 + Decimal(bucket.cache_read_tokens) * price.cache_read_per_million
                 + Decimal(bucket.cache_write_tokens) * price.cache_write_per_million
             )
+            if price.pricing_note == deepseek.RULE:
+                peak = bucket.deepseek_peak
+                if (peak is None or bucket.cache_write_tokens or price.model not in deepseek.MODELS
+                        or price.model != bucket.model.lower() or bucket.date < price.effective_from):
+                    return None
+                peak_cost = (Decimal(peak.input_tokens) * price.input_per_million
+                             + Decimal(peak.output_tokens) * price.output_per_million
+                             + Decimal(peak.cache_read_tokens) * price.cache_read_per_million)
+                total = (total + peak_cost) / 2
             rounded_decimal = total.to_integral_value(rounding=ROUND_HALF_UP)
     except DecimalException as exc:
         raise HTTPException(
@@ -89,6 +99,7 @@ def _mutable_state(values: dict[str, object]) -> tuple[object, ...]:
         values["output_tokens"],
         values["cache_read_tokens"],
         values["cache_write_tokens"],
+        values["deepseek_peak"],
         values["is_deleted"],
         values["report_schema_version"],
         values["collector_version"],
@@ -105,6 +116,7 @@ def _existing_mutable_state(existing: DailyUsage) -> tuple[object, ...]:
         existing.output_tokens,
         existing.cache_read_tokens,
         existing.cache_write_tokens,
+        existing.deepseek_peak,
         existing.is_deleted,
         existing.report_schema_version,
         existing.collector_version,
@@ -157,6 +169,7 @@ def _values_for_bucket(
         "tool": bucket.tool,
         "model": bucket.model,
         "source": bucket.source,
+        "deepseek_peak": bucket.deepseek_peak.model_dump() if bucket.deepseek_peak else None,
         "is_deleted": bucket.deleted,
         "completeness": bucket.completeness,
         "input_tokens": bucket.input_tokens,
@@ -378,6 +391,10 @@ def ingest_daily_usage(
             # previously unpriced exact row. Keep it unpriced rather than using
             # delete/resurrect as an implicit historical repricing workflow.
             price = None
+        elif (existing.deepseek_peak is None and bucket.deepseek_peak is not None
+              and new_price is not None and new_price.pricing_note == deepseek.RULE):
+            # Exact evidence was added by an upgraded client, never infer old peak counts.
+            price = new_price
         elif existing.completeness != "exact":
             # A non-exact bucket is intentionally unpriced. Its later exact
             # replacement may select the effective price at that point.
@@ -393,6 +410,12 @@ def ingest_daily_usage(
             price=price,
             now=now,
         )
+        if (not bucket.deleted and existing.deepseek_peak is not None and bucket.deepseek_peak is None
+                and all(values[f] == getattr(existing, f) for f in (
+                    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))):
+            # An unchanged legacy-client refresh must not erase a verified split.
+            for key in ("deepseek_peak", "price_version_id", "cost_microunits", "cost_currency"):
+                values[key] = getattr(existing, key)
         existing_state = _existing_mutable_state(existing)
         incoming_state = _mutable_state(values)
         if (
@@ -440,6 +463,7 @@ def ingest_daily_usage(
                 "cache_read_tokens",
                 "cache_write_tokens",
                 "is_deleted",
+                "deepseek_peak",
                 "report_schema_version",
                 "collector_version",
                 "completeness",

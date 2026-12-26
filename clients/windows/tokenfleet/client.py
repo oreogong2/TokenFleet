@@ -175,7 +175,7 @@ class TokenFleetClient:
             status = error.status if isinstance(error, NetworkError) else None
             state.last_sync_error = state.last_sync_error if state.reconnect_required else (
                 f"同步失败（HTTP {status}），请检查连接状态" if status in (401, 403)
-                else "同步暂未成功，计划任务会重试；可运行 tokenfleet sync"
+                else "同步暂未成功，可运行 tokenfleet sync 重试"
             )
             self.state_store.save(state)
             raise
@@ -314,6 +314,22 @@ class TokenFleetClient:
     def rank_url(self) -> str:
         credential = self._credential_for_pinned_origin()
         return credential.server_origin + PUBLIC_RANK_PATH
+
+    def annual_url(self) -> str:
+        credential = self._credential_for_pinned_origin()
+        path = "/api/v1/devices/me/community-share-grants"
+        body = b"{}"
+        headers = signed_headers(device_id=credential.device_id, device_secret=credential.device_secret,
+                                 body=body, path=path, machine_fingerprint=self.state_store.load().machine_fingerprint)
+        result = self._machine_request(lambda: self.transport.post_bytes(
+            credential.server_origin + path, body, headers=headers, expected_status=201))
+        if not isinstance(result, dict):
+            raise ProtocolError("年度报告暂时不可用")
+        member, grant = result.get("public_id"), result.get("grant")
+        if (not isinstance(member, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", member)
+                or not isinstance(grant, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", grant)):
+            raise ProtocolError("年度报告暂时不可用")
+        return f"{credential.server_origin}/rank#/rank/p/{member}?period=year&share_grant={grant}"
 
     def community_rank(self) -> dict[str, Any]:
         credential = self._credential_for_pinned_origin()

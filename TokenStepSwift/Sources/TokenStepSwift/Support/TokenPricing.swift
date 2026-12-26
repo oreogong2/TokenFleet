@@ -8,6 +8,7 @@ struct TokenPricingUsage: Hashable {
     var cacheWriteTokens: Int
     var totalTokens: Int
     var breakdownComplete: Bool
+    var deepseekPeak: DeepSeekPeak? = nil
 
     var componentsMatchTotal: Bool {
         let values = [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens]
@@ -72,6 +73,7 @@ struct ServerTokenPriceCatalog: Decodable {
     let prices: [Price]
     // Only a byte-equivalent legacy projection can upgrade an equal revision.
     private(set) var legacyProjectionVersion: String?
+    private(set) var beta18ProjectionVersion: String?
 
     static let maximumBytes = 2 * 1024 * 1024
 
@@ -99,14 +101,28 @@ struct ServerTokenPriceCatalog: Decodable {
                   guard let source = URLComponents(string: row.sourceUrl) else { return false }
                   let google = source.host == "aistudio.google.com"
                   guard google == row.model.hasPrefix("gemini-") else { return false }
+                  let cursor = source.host == "cursor.com" || source.host == "prod.cursor.com"
+                  if cursor {
+                      guard row.tool == "Cursor", ["composer-2.5", "composer-2.5-fast"].contains(row.model),
+                            ["/docs/models/cursor-composer-2-5", "/docs/models/cursor-composer-2-5/"].contains(source.path)
+                      else { return false }
+                  }
+                  if row.pricingNote == DeepSeekPeak.rule {
+                      guard row.sourceUrl == "https://api-docs.deepseek.com/quick_start/pricing" ||
+                              row.sourceUrl == "https://api-docs.deepseek.com/quick_start/pricing/",
+                            row.tool == "*", DeepSeekPeak.models.contains(row.model),
+                            row.cacheWritePerMillion == nil, row.cacheReadPerMillion != nil,
+                            row.effectiveFrom >= "2026-12-26" else { return false }
+                  }
                   if google {
-                      let base = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+                      let base = ["gemini-helium", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
                       let effort = #"^gemini-4-((carbon|neon|hydrogen)-(low|medium|high)|(neon|hydrogen)-xhigh)$"#
                       guard ["https://aistudio.google.com/docs/pricing",
                              "https://aistudio.google.com/docs/pricing/"].contains(row.sourceUrl),
                             row.cacheWritePerMillion == nil,
                             (row.tool == "*" && base.contains(row.model))
-                                || (row.tool == "Antigravity" && row.model.range(of: effort, options: .regularExpression) != nil)
+                                || (row.tool == "Antigravity" && (row.model.range(of: effort, options: .regularExpression) != nil
+                                      || row.model.range(of: #"^gemini-helium-(low|medium|high|xhigh)$"#, options: .regularExpression) != nil))
                       else { return false }
                   }
                   return UUID(uuidString: row.id) != nil && row.tool.count <= 128 && !row.tool.isEmpty
@@ -116,13 +132,24 @@ struct ServerTokenPriceCatalog: Decodable {
                       && validDay(row.effectiveFrom) && validDay(row.sourceCheckedAt)
                       && ["official_date", "ledger_first_seen", "historical_verified", "first_observed"].contains(row.effectiveBasis)
                       && (row.pricingNote?.count ?? 0) <= 256
-                      && source.scheme == "https" && (google || officialHosts.contains(source.host ?? ""))
+                      && source.scheme == "https" && (google || cursor || officialHosts.contains(source.host ?? ""))
                       && source.user == nil && source.password == nil && source.port == nil
                       && source.query == nil && source.fragment == nil
               }) else { throw TokenPriceCatalogError.invalidCatalog }
         result.legacyProjectionVersion = nil
         if let rows = object["prices"] as? [[String: Any]] {
-            let legacy = rows.filter { row in
+            let prior = rows.filter { row in
+                let host = (row["source_url"] as? String).flatMap { URLComponents(string: $0)?.host }
+                return host != "cursor.com" && host != "prod.cursor.com"
+                    && row["pricing_note"] as? String != DeepSeekPeak.rule
+                    && !(row["model"] as? String ?? "").hasPrefix("gemini-helium")
+            }
+            if prior.count != rows.count {
+                object["prices"] = prior
+                result.beta18ProjectionVersion = digest(try JSONSerialization.data(
+                    withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]))
+            }
+            let legacy = prior.filter { row in
                 (row["source_url"] as? String).flatMap { URLComponents(string: $0)?.host } != "aistudio.google.com"
             }
             if legacy.count != rows.count {
@@ -183,14 +210,23 @@ struct ServerTokenPriceCatalog: Decodable {
             guard let latest = candidates.map(\.effectiveFrom).max() else { continue }
             let newest = candidates.filter { $0.effectiveFrom == latest }
             guard let row = newest.first, let rates = row.rates,
-                  newest.allSatisfy({ $0.currency == row.currency && $0.rates == rates }) else { return nil }
+                  newest.allSatisfy({ $0.currency == row.currency && $0.rates == rates && ($0.pricingNote == DeepSeekPeak.rule) == (row.pricingNote == DeepSeekPeak.rule) }) else { return nil }
             // Same unit and HALF_UP rounding as the server, once per daily ledger bucket.
             let tokens = [usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens]
+            var effective = tokens.map { Decimal($0) }
+            if row.pricingNote == DeepSeekPeak.rule {
+                guard let peak = usage.deepseekPeak, model.lowercased() == row.model,
+                      date <= "2027-12-31", usage.cacheWriteTokens == 0 else { return nil }
+                for (index, count) in [peak.input, peak.output, peak.read].enumerated() {
+                    guard count >= 0, count <= tokens[index] else { return nil }
+                    effective[index] = (effective[index] + Decimal(count)) / 2
+                }
+            }
             var total = Decimal.zero
-            for (count, rate) in zip(tokens, rates) {
+            for (count, rate) in zip(effective, rates) {
                 if count == 0 { continue }
                 guard let rate else { return nil }
-                var lhs = Decimal(count), rhs = rate, product = Decimal.zero, next = Decimal.zero
+                var lhs = count, rhs = rate, product = Decimal.zero, next = Decimal.zero
                 guard NSDecimalMultiply(&product, &lhs, &rhs, .plain) == .noError,
                       NSDecimalAdd(&next, &total, &product, .plain) == .noError else { return nil }
                 total = next
@@ -216,12 +252,14 @@ enum TokenPriceCatalogCache {
         let catalog: ServerTokenPriceCatalog
         let pricingVersion: String
         let legacyPricingVersion: String?
+        let beta18PricingVersion: String?
 
         init(origin: String, catalog: ServerTokenPriceCatalog) {
             self.origin = origin
             self.catalog = catalog
             let prefix = "server-usd-v1:\(ServerTokenPriceCatalog.digest(Data(origin.utf8)).prefix(16)):\(catalog.revision):"
             pricingVersion = prefix + catalog.version
+            beta18PricingVersion = catalog.beta18ProjectionVersion.map { prefix + $0 }
             legacyPricingVersion = catalog.legacyProjectionVersion.map { prefix + $0 }
         }
 
@@ -259,7 +297,7 @@ enum TokenPriceCatalogCache {
             guard catalog.revision >= old.catalog.revision else { throw TokenPriceCatalogError.staleCatalog }
             if catalog.revision == old.catalog.revision {
                 if catalog.version == old.catalog.version { return false }
-                guard catalog.legacyProjectionVersion == old.catalog.version else { throw TokenPriceCatalogError.staleCatalog }
+                guard catalog.legacyProjectionVersion == old.catalog.version || catalog.beta18ProjectionVersion == old.catalog.version else { throw TokenPriceCatalogError.staleCatalog }
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -286,7 +324,7 @@ struct HistoryPricingIndex {
             model = row.model
             usage = TokenPricingUsage(inputTokens: row.inputTokens, outputTokens: row.outputTokens,
                 cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens,
-                totalTokens: row.totalTokens, breakdownComplete: row.breakdownComplete)
+                totalTokens: row.totalTokens, breakdownComplete: row.breakdownComplete, deepseekPeak: row.deepseekPeak)
         }
     }
 
@@ -331,7 +369,7 @@ enum TokenPricingCatalog {
         let pricing = context
         let version = pricing?.pricingVersion ?? "server-usd-v1:unavailable"
         guard storedVersion != version else { return false }
-        if let storedVersion, storedVersion == pricing?.legacyPricingVersion { return true }
+        if let storedVersion, storedVersion == pricing?.legacyPricingVersion || storedVersion == pricing?.beta18PricingVersion { return true }
         guard let storedVersion, !storedVersion.isEmpty else { return true }
         if storedVersion.hasPrefix("public-usd-") || storedVersion == "server-usd-v1:unavailable" { return true }
         guard let old = revision(storedVersion), let current = revision(version) else { return false }
@@ -342,7 +380,7 @@ enum TokenPricingCatalog {
         let pricing = context
         let version = pricing?.pricingVersion ?? "server-usd-v1:unavailable"
         guard let storedVersion, !storedVersion.isEmpty, storedVersion != version,
-              storedVersion != pricing?.legacyPricingVersion else { return false }
+              storedVersion != pricing?.legacyPricingVersion, storedVersion != pricing?.beta18PricingVersion else { return false }
         if storedVersion.hasPrefix("public-usd-") || storedVersion == "server-usd-v1:unavailable" { return false }
         guard let old = revision(storedVersion), let current = revision(version) else { return true }
         return old.0 != current.0 || old.1 >= current.1
@@ -366,7 +404,9 @@ actor TokenPriceCatalogRefresh {
         if let last = lastAttempt[key], now.timeIntervalSince(last) < 15 * 60 { return false }
         lastAttempt[key] = now
         let endpoint = origin.appendingPathComponent("api/v1/public/price-catalog")
-            .appending(queryItems: [URLQueryItem(name: "include_gemini", value: "1")])
+            .appending(queryItems: [URLQueryItem(name: "include_gemini", value: "1"),
+                                    URLQueryItem(name: "include_cursor", value: "1"),
+                                    URLQueryItem(name: "include_beta19", value: "1")])
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 8
         if let cache = TokenPriceCatalogCache.load(at: file, origin: origin) {

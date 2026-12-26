@@ -9,10 +9,10 @@ const actionHeaders = {"X-TokenFleet-Action": "1", "X-TokenFleet-Token": actionT
 const formatTokens = (value) => new Intl.NumberFormat("zh-CN", {notation: value >= 1000000 ? "compact" : "standard", maximumFractionDigits: 1}).format(value || 0);
 
 function bars(target, values) {
-  const entries = Object.entries(values || {});
+  const entries = Object.entries(values || {}).sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
   if (!entries.length) { target.innerHTML = '<p class="empty">暂无本周记录</p>'; return; }
-  const max = Math.max(...entries.map(([, value]) => value));
-  target.innerHTML = entries.slice(0, 8).map(([name, value]) => `<div class="bar"><div><span title="${escapeHTML(name)}">${escapeHTML(name)}</span><b>${formatTokens(value)}</b></div><i style="--value:${Math.max(3, value / max * 100)}%"></i></div>`).join("");
+  const max = entries.reduce((largest, [, value]) => Math.max(largest, value), 1);
+  target.innerHTML = entries.map(([name, value]) => `<div class="bar"><div><span title="${escapeHTML(name)}">${escapeHTML(name)}</span><b>${formatTokens(value)}</b></div><progress value="${Number(value)}" max="${max}" aria-label="${escapeHTML(name)}"></progress></div>`).join("");
 }
 
 function escapeHTML(value) {
@@ -74,7 +74,8 @@ async function load() {
     void loadRank(current);
   }
   $("#sync-success").textContent = data.sync?.last_success_at ? `上次成功：${data.sync.last_success_at}` : "尚未成功同步";
-  $("#sync-error").textContent = data.sync?.last_error || "自动同步每 6 小时运行；登录和错过任务时补跑";
+  const mode = {task: "计划任务 · 每 6 小时同步", login: "登录启动 · 每 6 小时同步，失败自动重试", manual: "未启用自动同步，可手动运行 tokenfleet sync"};
+  $("#sync-error").textContent = [mode[data.sync?.mode] || "自动同步状态待确认", data.sync?.last_error].filter(Boolean).join(" · ");
   const skipped = Object.values(data.sync?.skipped_records || {}).reduce((sum, value) => sum + value, 0);
   $("#sync-skipped").textContent = [skipped ? `本轮跳过 ${skipped} 条无法确认完整用量的记录，正常记录仍计入` : "", data.sync?.omitted_buckets ? `上次同步有 ${data.sync.omitted_buckets} 项用量只保留在本机（模型名是文件路径或服务器拒收）` : ""].filter(Boolean).join("；");
   bars($("#tools"), data.week.tools);
@@ -85,6 +86,11 @@ async function load() {
   $("#cursor-delete").disabled = !data.cursor.imported;
   $("#status").textContent = data.privacy;
 }
+
+$("#annual").addEventListener("click", () => run(async () => {
+  const response = await fetch("/api/annual", {method:"POST", headers:{...actionHeaders, "Content-Type":"application/json"}, body:"{}"});
+  if (!response.ok) throw new Error((await response.json()).error || "年度报告暂时不可用");
+}));
 
 let deviceCodeExpiry = 0;
 let deviceCodeTimer;
